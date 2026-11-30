@@ -28,6 +28,22 @@
 #   - Needs: jq, sudo (rules directory is root-owned).
 #   - Rule JSON layout follows the OpenSnitch rule format: "operator" of type
 #     "list" holds the conditions, which are ANDed together.
+#
+# Additional functions (added later; the ones above are unchanged)
+#   opensnitch_write_rule_conditions <name> <action> <precedence> <description> <condition>...
+#       Generic variant for rules that need other operands than process.path and
+#       dest.host. Each <condition> is "operand,type,data"; all are ANDed.
+#       The split happens on the first two commas only, so data may contain commas.
+#         operand: process.path | process.command | process.env.<NAME> | dest.ip |
+#                  dest.host | dest.port | dest.network | protocol | iface.out | ...
+#         type:    simple | regexp | network
+#       Example (qBittorrent via VPN only):
+#         opensnitch_write_rule_conditions qbittorrent-allow-vpn allow true "qBittorrent via VPN" \
+#             'process.path,regexp,^/app/bin/qbittorrent$' 'iface.out,regexp,^(proton0|lo)$'
+#   opensnitch_remove_rule <name>
+#       Deletes <rules dir>/<name>.json if it exists (no error if it does not).
+#   opensnitch_write_rule is now a thin wrapper over opensnitch_write_rule_conditions and
+#   produces exactly the same JSON as before.
 ##################################################################################
 
 if [ -n "${HELPER_OPENSNITCH_LOADED:-}" ]; then
@@ -44,9 +60,10 @@ opensnitch_is_present() {
   [ -d "$(opensnitch_rules_dir)" ]
 }
 
-opensnitch_write_rule() {
+# Generic writer. Conditions come as "operand,type,data" strings (see header).
+opensnitch_write_rule_conditions() {
   local name="$1" action="$2" precedence="$3" description="$4"
-  local proc_re="${5:-}" host_re="${6:-}"
+  shift 4
   local rules_dir tmp now
 
   rules_dir="$(opensnitch_rules_dir)"
@@ -56,20 +73,39 @@ opensnitch_write_rule() {
   now="$(date -u +%Y-%m-%dT%H:%M:%S.000000000Z)"
   tmp="$(mktemp)"
 
-  # Build the condition list: one entry per non-empty regex. `data` carries the
-  # same list as a JSON string, which is how OpenSnitch stores list operators.
+  # One list entry per condition. `data` carries the same list as a JSON string,
+  # which is how OpenSnitch stores list operators. capture() splits on the first
+  # two commas only, so the data part may contain commas.
   jq -n \
     --arg name "$name" --arg action "$action" --arg prec "$precedence" \
-    --arg desc "$description" --arg proc "$proc_re" --arg host "$host_re" \
-    --arg now "$now" '
-    [ (if $proc != "" then {type:"regexp", operand:"process.path", sensitive:false, data:$proc} else empty end),
-      (if $host != "" then {type:"regexp", operand:"dest.host",    sensitive:false, data:$host} else empty end) ] as $ops
+    --arg desc "$description" --arg now "$now" '
+    [ $ARGS.positional[]
+      | capture("^(?<operand>[^,]*),(?<type>[^,]*),(?<data>.*)$")
+      | {type:.type, operand:.operand, sensitive:false, data:.data} ] as $ops
     | { created:$now, updated:$now, name:$name, description:$desc,
         enabled:true, precedence:($prec == "true"), nolog:false,
         action:$action, duration:"always",
         operator:{ type:"list", operand:"list", sensitive:false,
-                   data:($ops | tojson), list:$ops } }' >"$tmp" || { rm -f "$tmp"; return 1; }
+                   data:($ops | tojson), list:$ops } }' --args "$@" >"$tmp" || { rm -f "$tmp"; return 1; }
 
-  sudo install -D -m 0644 -o root -g root "$tmp" "$rules_dir/$name.json"
+  sudo install -D -m 0644 -o root -g root "$tmp" "$rules_dir/$name.json" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
+}
+
+# Original API, unchanged for existing callers: optional process and host regexes.
+opensnitch_write_rule() {
+  local name="$1" action="$2" precedence="$3" description="$4"
+  local proc_re="${5:-}" host_re="${6:-}"
+  local -a conds=()
+
+  if [ -n "$proc_re" ]; then conds+=("process.path,regexp,${proc_re}"); fi
+  if [ -n "$host_re" ]; then conds+=("dest.host,regexp,${host_re}"); fi
+
+  opensnitch_write_rule_conditions "$name" "$action" "$precedence" "$description" "${conds[@]}"
+}
+
+opensnitch_remove_rule() {
+  local f
+  f="$(opensnitch_rules_dir)/$1.json"
+  if [ -e "$f" ]; then sudo rm -f -- "$f"; fi
 }
