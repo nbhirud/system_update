@@ -28,6 +28,13 @@
 #       bash qbittorrent.sh
 #   (c) verify an existing setup without changing anything:
 #       bash qbittorrent.sh --verify-setup
+#   (d) before formatting the PC: save the client state (torrent list, progress, UI layout):
+#       bash qbittorrent.sh --export-state                       # default: next to the script backups
+#       bash qbittorrent.sh --export-state /path/to/my/backups   # into your own backup directory
+#       The export lands in <dir>/qbittorrent_state_<timestamp>/ so it sits beside other apps' exports.
+#   (e) after the clean install, restore from wherever you kept it (repeatable):
+#       bash qbittorrent.sh --state-from /path/to/my/backups
+#       Without --state-from the script still searches its own backup folder.
 # Any QB_* variable from "User defined variables" can be exported before the call
 # to override its default, e.g.  QB_PORT=51413 bash qbittorrent.sh
 
@@ -196,6 +203,9 @@ VERIFY_FAILS=0 VERIFY_WARNS=0
 ##################################################################################
 USE_LOCAL_VPN=false
 VERIFY_ONLY=false
+EXPORT_STATE=false
+EXPORT_DIR=""            # destination for --export-state (empty = script backup area)
+STATE_FROM_DIRS=()       # extra places to look for exported state (--state-from)
 
 # Used before helper_logging.sh is sourced (and if it is missing).
 _die() { echo "ERROR: $*" >&2; exit 1; }
@@ -206,6 +216,12 @@ Usage: qbittorrent.sh [options]
   --use-local-vpn              bind qBittorrent to the Proton VPN interface (fail-closed);
                                you will be asked to connect the VPN first
   --verify-setup               only run the verification section
+  --export-state [DIR]         closes qBittorrent and saves its state (run this BEFORE
+                               formatting the PC). DIR is your own backup directory; the
+                               export goes in DIR/qbittorrent_state_<timestamp>/.
+                               Without DIR it is saved in the script's backup area.
+  --state-from DIR             also look for exported state in DIR (repeatable); DIR may be
+                               one export or a directory that holds several
   --real-user NAME             user to set up (default: invoking user)
   --filename-timestamp STAMP   shared timestamp for backup/download/log dirs
   -h, --help                   this text
@@ -217,6 +233,15 @@ parse_options() {
         case "$1" in
             --use-local-vpn) USE_LOCAL_VPN=true ;;
             --verify-setup)  VERIFY_ONLY=true ;;
+            --export-state)
+                EXPORT_STATE=true
+                # The directory is optional: take the next argument only if it is not an option.
+                if [[ $# -ge 2 && "$2" != -* ]]; then EXPORT_DIR="$2"; shift; fi ;;
+            --export-state=*) EXPORT_STATE=true; EXPORT_DIR="${1#*=}" ;;
+            --state-from)
+                [[ $# -ge 2 ]] || _die "--state-from needs a directory"
+                STATE_FROM_DIRS+=("$2"); shift ;;
+            --state-from=*) STATE_FROM_DIRS+=("${1#*=}") ;;
             --real-user)
                 [[ $# -ge 2 ]] || _die "--real-user needs a value"
                 REAL_USER="$2"; shift ;;
@@ -255,6 +280,14 @@ getter() {
     local name="$1"
     shift
     sh "${GETTER_DIR}/${name}.sh" "$@" 2>/dev/null || true
+}
+
+# Absolute path with a leading ~ expanded to the target user's home (no need for it to exist).
+expand_path() {
+    local p="$1"
+    p="${p/#\~/${HOME_DIR}}"
+    [[ "$p" == /* ]] || p="${PWD}/${p}"
+    realpath -m -- "$p"
 }
 
 # Nearest parent of a path that already exists (the target may not be created yet).
@@ -995,44 +1028,99 @@ for p in sorted(found):
 PY
 }
 
-# Restores the complete client state from the backup taken in this run, so a re-run (or the
-# first switch from the dnf package) leaves everything as it was: torrent list and progress,
+# Rating of a saved state: the newest of its config file and its resume files. Used to pick
+# the most recent state when several backups/exports exist.
+state_score() { # <conf file> <data dir>
+    local t1 t2
+    t1="$(stat -c %Y "$1" 2>/dev/null || echo 0)"
+    t2="$(find "$2/BT_backup" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1 | cut -d. -f1)"
+    echo $((t1 > ${t2:-0} ? t1 : ${t2:-0}))
+}
+
+# Looks for saved client state in this run's backup AND in every earlier backup/export under
+# QBITTORRENT_BACKUP_DIR_BASE, for both layouts (dnf: ~/.config + ~/.local/share, Flatpak:
+# ~/.var/app/<id>), whatever user name they were taken under. Sets SRC_CFG/SRC_DATA/SRC_CACHE
+# to the newest one. After a clean install the "live" folders are gone; the saved copies are
+# what restores everything.
+SRC_CFG="" SRC_DATA="" SRC_CACHE=""
+find_state_source() {
+    SRC_CFG="" SRC_DATA="" SRC_CACHE=""
+    local best=0 root conf cfg data cache base score
+    local -a roots=("$QBITTORRENT_CURRENT_BACKUP_DIR")
+    while IFS= read -r -d '' root; do roots+=("$root"); done < <(find "$QBITTORRENT_BACKUP_DIR_BASE" -mindepth 1 -maxdepth 1 -type d ! -path "$QBITTORRENT_CURRENT_BACKUP_DIR" -print0 2>/dev/null)
+    # --state-from: every directory holding a MANIFEST.txt (what --export-state writes), either
+    # DIR itself or up to two levels below it. Looking only for exports keeps the search away from
+    # the rest of a large backup directory.
+    local from conf_manifest
+    for from in "${STATE_FROM_DIRS[@]}"; do
+        from="$(expand_path "$from")"
+        [[ -d "$from" ]] || { log_warn "--state-from: ${from} is not a directory"; continue; }
+        while IFS= read -r -d '' conf_manifest; do roots+=("$(dirname "$conf_manifest")"); done < <(find "$from" -maxdepth 3 -type f -name MANIFEST.txt -print0 2>/dev/null)
+    done
+    for root in "${roots[@]}"; do
+        [[ -d "$root" ]] || continue
+        while IFS= read -r -d '' conf; do
+            cfg="$(dirname "$conf")"
+            case "$cfg" in
+                */.var/app/*/config/qBittorrent)
+                    base="${cfg%/config/qBittorrent}"
+                    data="${base}/data/qBittorrent"; cache="${base}/cache/qBittorrent" ;;
+                */.config/qBittorrent)
+                    base="${cfg%/.config/qBittorrent}"
+                    data="${base}/.local/share/qBittorrent"
+                    [[ -d "$data" ]] || data="${base}/.local/share/data/qBittorrent"
+                    cache="${base}/.cache/qBittorrent" ;;
+                *) continue ;;
+            esac
+            score="$(state_score "$conf" "$data")"
+            if ((score > best)); then best="$score"; SRC_CFG="$cfg"; SRC_DATA="$data"; SRC_CACHE="$cache"; fi
+        done < <(find "$root" -type f -path '*/qBittorrent/qBittorrent.conf' -print0 2>/dev/null)
+    done
+    # No config anywhere, but resume data exists: use the newest resume data on its own.
+    if [[ -z "$SRC_DATA" ]]; then
+        for root in "${roots[@]}"; do
+            [[ -d "$root" ]] || continue
+            while IFS= read -r -d '' data; do
+                data="$(dirname "$data")"
+                score="$(state_score /nonexistent "$data")"
+                if ((score > best)); then best="$score"; SRC_DATA="$data"; SRC_CFG="${data/\/data\/qBittorrent/\/config\/qBittorrent}"; SRC_CACHE=""; fi
+            done < <(find "$root" -type d -name BT_backup -print0 2>/dev/null)
+        done
+    fi
+}
+
+# Restores the complete client state, so a re-run, the first switch from the dnf package and
+# a clean Fedora install all end with everything as it was: torrent list and progress,
 # categories, watch folders, lifetime stats, cache. The freshly generated qBittorrent.conf is
 # the only thing NOT copied; write_config() merges the UI-state keys of the old one into it.
-# The source is whichever setup (old dnf dirs or an existing Flatpak) was used last.
 # Files in the Torrents directory are never touched by this script.
 carry_over_state() {
     [[ "$QB_MIGRATE_TORRENT_STATE" == true ]] || return 0
     log_header "Carrying over client state"
-    local root="$QBITTORRENT_CURRENT_BACKUP_DIR" best_cfg="" best_data="" best_cache="" best_time=0 t
-    local -a cfgs=("${root}${QB_CONF_DIR}" "${root}${HOME_DIR}/.config/qBittorrent")
-    local -a datas=("${root}${QB_DATA_DIR}" "${root}${HOME_DIR}/.local/share/qBittorrent")
-    local -a caches=("${root}${QB_FLATPAK_DIR}/cache/qBittorrent" "${root}${HOME_DIR}/.cache/qBittorrent")
-    local i
-    for i in 0 1; do
-        t=0
-        [[ -f "${cfgs[i]}/qBittorrent.conf" ]] && t="$(stat -c %Y "${cfgs[i]}/qBittorrent.conf")"
-        if ((t > best_time)); then best_time="$t"; best_cfg="${cfgs[i]}"; best_data="${datas[i]}"; best_cache="${caches[i]}"; fi
-    done
-    # No config found but resume data exists (e.g. config was deleted): use the data dir alone.
-    if [[ -z "$best_data" ]]; then
-        for i in 0 1; do [[ -d "${datas[i]}/BT_backup" ]] && { best_data="${datas[i]}"; best_cfg="${cfgs[i]}"; best_cache="${caches[i]}"; break; }; done
-    fi
-    if [[ -z "$best_data" && -z "$best_cfg" ]]; then log_info "no previous state found; starting empty"; return 0; fi
+    find_state_source
+    if [[ -z "$SRC_DATA" && ! -f "${SRC_CFG}/qBittorrent.conf" ]]; then log_info "no previous state found; starting empty"; return 0; fi
 
     install -d -m 700 "$QB_CONF_DIR" "$QB_DATA_DIR" "${QB_FLATPAK_DIR}/cache/qBittorrent"
-    # config dir: everything except the regenerated config file and the theme folder
-    if [[ -d "$best_cfg" ]]; then
-        find "$best_cfg" -mindepth 1 -maxdepth 1 ! -name qBittorrent.conf ! -name themes -exec cp -a {} "$QB_CONF_DIR/" \;
-        [[ -f "${best_cfg}/qBittorrent.conf" ]] && QB_OLD_CONF_FILE="${best_cfg}/qBittorrent.conf"
+    if [[ -d "$SRC_CFG" ]]; then
+        find "$SRC_CFG" -mindepth 1 -maxdepth 1 ! -name qBittorrent.conf ! -name themes -exec cp -a {} "$QB_CONF_DIR/" \;
+        [[ -f "${SRC_CFG}/qBittorrent.conf" ]] && QB_OLD_CONF_FILE="${SRC_CFG}/qBittorrent.conf"
     fi
-    [[ -d "$best_data" ]] && cp -a "${best_data}/." "$QB_DATA_DIR/"
-    [[ -d "$best_cache" ]] && cp -a "${best_cache}/." "${QB_FLATPAK_DIR}/cache/qBittorrent/"
+    [[ -d "$SRC_DATA" ]] && cp -a "${SRC_DATA}/." "$QB_DATA_DIR/"
+    [[ -n "$SRC_CACHE" && -d "$SRC_CACHE" ]] && cp -a "${SRC_CACHE}/." "${QB_FLATPAK_DIR}/cache/qBittorrent/"
+    # Some setups keep BT_backup next to the config; the app only looks in the data dir.
+    if [[ -d "${QB_CONF_DIR}/BT_backup" && ! -d "${QB_DATA_DIR}/BT_backup" ]]; then mv "${QB_CONF_DIR}/BT_backup" "${QB_DATA_DIR}/"; fi
 
     local n=0
     [[ -d "${QB_DATA_DIR}/BT_backup" ]] && n="$(find "${QB_DATA_DIR}/BT_backup" -name '*.fastresume' | wc -l)"
-    log_success "restored ${n} torrent(s) with resume data from ${best_data#"$root"}"
+    log_success "restored ${n} torrent(s) with resume data from ${SRC_DATA}"
     [[ -f "${QB_DATA_DIR}/torrents.db" ]] && log_info "SQLite resume storage found; save paths inside it are not scanned for sandbox access"
+
+    # Resume data stores absolute paths. A different user name/home means they no longer exist.
+    local old_home
+    old_home="$(printf '%s' "$SRC_CFG" | sed -E 's#^.*/(home/[^/]+|root)/(\.var|\.config)/.*#/\1#')"
+    if [[ "$old_home" == /home/* || "$old_home" == /root ]] && [[ "$old_home" != "$HOME_DIR" ]]; then
+        log_warn "state was saved under ${old_home}, this home is ${HOME_DIR}: stored torrent paths will not match. Use the same user name, or fix with 'Set location' in qBittorrent."
+    fi
 
     # Make sure the sandbox can see wherever existing torrents are stored.
     local d covered
@@ -1046,6 +1134,46 @@ carry_over_state() {
             log_info "existing torrents use ${d}: it will be added to the sandbox"
         fi
     done < <(scan_state_dirs "$QB_DATA_DIR" "$QB_CONF_DIR" | sort -u)
+}
+
+# --export-state: closes qBittorrent cleanly, then saves the live state (Flatpak or dnf layout,
+# whichever exists) into the backup area with full paths, exactly where carry_over_state()
+# looks after a clean install. Keep that area on a disk that survives the format (it lives
+# under ~/nb), and in your regular off-disk backup.
+export_state() {
+    log_header "Exporting qBittorrent state"
+    local out item n=0 found=false
+    # Work out the destination and check it BEFORE creating anything.
+    if [[ -n "$EXPORT_DIR" ]]; then
+        # Your own backup directory: the export gets a self-describing subfolder next to the
+        # exports of other apps. Only that subfolder's permissions are changed, never DIR's.
+        out="$(expand_path "$EXPORT_DIR")/qbittorrent_state_${FILENAME_TIMESTAMP}"
+    else
+        out="${QBITTORRENT_BACKUP_DIR_BASE}/state_export_${FILENAME_TIMESTAMP}"
+    fi
+    # Exporting into one of the folders being exported would copy the export into itself.
+    for item in "$QB_FLATPAK_DIR" "${HOME_DIR}/.config/qBittorrent" "${HOME_DIR}/.local/share/qBittorrent" "${HOME_DIR}/.cache/qBittorrent"; do
+        [[ "$out" == "$item" || "$out" == "$item"/* ]] && log_die "export directory ${out} is inside ${item}"
+    done
+    mkdir -p "$out" || log_die "cannot create ${out}"
+    [[ -n "$EXPORT_DIR" ]] || chmod 700 "$QBITTORRENT_BACKUP_DIR_BASE" 2>/dev/null || true
+    chmod 700 "$out"
+    for item in "$QB_FLATPAK_DIR" "${HOME_DIR}/.config/qBittorrent" "${HOME_DIR}/.local/share/qBittorrent" "${HOME_DIR}/.cache/qBittorrent"; do
+        if [[ -e "$item" ]]; then found=true; backup_path_parents "$item" "$out"; fi
+    done
+    [[ "$found" == true ]] || log_die "no qBittorrent state found to export"
+    n="$(find "$out" -name '*.fastresume' | wc -l)"
+    {
+        echo "exported:  $(date -Is)"
+        echo "user:      ${REAL_USER}"
+        echo "home:      ${HOME_DIR}"
+        echo "torrents:  ${n} (resume files)"
+        echo "restore:   install Fedora, create the same user, restore ~/nb, then run:"
+        echo "           bash qbittorrent.sh --state-from $(dirname "$out")"
+    } >"${out}/MANIFEST.txt"
+    log_success "exported ${n} torrent state file(s) to ${out}"
+    log_info "Also copy ${QB_TORRENTS_DIR} (it holds the actual data and partial downloads)."
+    log_info "Restore later with: bash qbittorrent.sh --state-from $(dirname "$out")"
 }
 
 ##################################################################################
@@ -1382,6 +1510,12 @@ main() {
         verify_setup
         return
     fi
+    if [[ "$EXPORT_STATE" == true ]]; then
+        start_sudo_keepalive
+        stop_qbittorrent
+        export_state
+        return
+    fi
 
     start_sudo_keepalive
     vpn_gate                # first: a failed VPN must leave the system untouched
@@ -1440,6 +1574,9 @@ fi
 #   list and progress (BT_backup), categories, watch folders, stats, cache. Every SETTING is
 #   rebuilt from scratch; only UI layout keys and (optionally) tracker cookies are merged in
 #   from the old config. Cookies are plain-text session tokens: QB_KEEP_COOKIES=false drops them.
+# - --export-state DIR writes DIR/qbittorrent_state_<timestamp>/ (full paths + MANIFEST.txt);
+#   --state-from DIR finds those by their MANIFEST.txt, so DIR can be a general backup
+#   directory shared with other apps without the script crawling through it.
 # - Directories that existing torrents use outside the Torrents dir are found in the resume
 #   data and added to the sandbox automatically (logged). Broad ones ($HOME, /home, /) never are.
 # - Helpers dnf_install_packages / backup_* are assumed to escalate with sudo themselves.
