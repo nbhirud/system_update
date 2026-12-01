@@ -159,6 +159,13 @@ QB_VPN_INTERFACE="${QB_VPN_INTERFACE:-}"            # empty = auto-detect the Pr
 QB_VPN_WAIT_SECONDS="${QB_VPN_WAIT_SECONDS:-300}"   # how long to wait for you to connect
 QB_VPN_CHECK_URL="${QB_VPN_CHECK_URL:-https://api.protonvpn.ch/vpn/location}"
 
+# ---- Dark UI theme ----------------------------------------------------------------------
+# catppuccin-mocha (darkest) | catppuccin-macchiato | catppuccin-frappe | dracula |
+# system-dark (qBittorrent's built-in dark color scheme, nothing is downloaded) | none
+# Downloads are pinned to a release/hash; a mismatch falls back to system-dark.
+QB_UI_THEME="${QB_UI_THEME:-catppuccin-mocha}"
+QB_THEME_PATH="" QB_COLOR_SCHEME="Dark"
+
 # ---- Misc ---------------------------------------------------------------------------
 QB_MIGRATE_TORRENT_STATE="${QB_MIGRATE_TORRENT_STATE:-true}" # keep your torrent list / seeding state
 QB_OPENSNITCH_RULES_DIR="${OPENSNITCH_RULES_DIR:-/etc/opensnitchd/rules}"
@@ -692,6 +699,48 @@ prepare_trackers() {
     fetch_tracker_list i2p "$QB_I2P_LIST_NAME" 1
 }
 
+# Prints "<url> <sha256>" for a known theme, nothing for an unknown one. Catppuccin is pinned
+# to release v2.0.1; Dracula only offers a master-branch file, so its content hash is the pin.
+theme_source() {
+    case "$1" in
+        catppuccin-mocha)     echo "https://github.com/catppuccin/qbittorrent/releases/download/v2.0.1/catppuccin-mocha.qbtheme f6ddf59ed881ea4a423e8d48a73f6f507c594a560f398097891fcb70bc8255e1" ;;
+        catppuccin-macchiato) echo "https://github.com/catppuccin/qbittorrent/releases/download/v2.0.1/catppuccin-macchiato.qbtheme f889fa406c5163ba8fabecbe5026b22cdff56d33c0608cafbfaf63f7f964d000" ;;
+        catppuccin-frappe)    echo "https://github.com/catppuccin/qbittorrent/releases/download/v2.0.1/catppuccin-frappe.qbtheme 61a681e678e23f11f8c71b640c23a72a7ce3467cecdbea52ae7a72ed1d3c18a4" ;;
+        dracula)              echo "https://github.com/dracula/qbittorrent/raw/master/dracula.qbtheme b4485f9f4ee6139b7c77bbfb72206b608bcfa748f34d49205c4c4b65e7976d37" ;;
+    esac
+}
+
+# Installs the chosen .qbtheme into the app's own config dir (inside the sandbox) after
+# hash and ClamAV checks. A .qbtheme is a Qt resource file with a stylesheet and a JSON
+# config: it cannot run code, but it is still verified like any other download.
+# The color scheme is also set to Dark so menus, dialogs and scrollbars match.
+install_theme() {
+    log_header "UI theme: ${QB_UI_THEME}"
+    QB_THEME_PATH=""
+    QB_COLOR_SCHEME="Dark"
+    case "$QB_UI_THEME" in
+        none) QB_COLOR_SCHEME="System"; log_info "no theme requested"; return 0 ;;
+        system-dark) log_info "using qBittorrent's built-in dark color scheme"; return 0 ;;
+    esac
+    local src url sha file dest
+    src="$(theme_source "$QB_UI_THEME")"
+    if [[ -z "$src" ]]; then log_warn "unknown theme '${QB_UI_THEME}'; using the built-in dark scheme"; return 0; fi
+    read -r url sha <<<"$src"
+    mkdir -p "$QBITTORRENT_CURRENT_DOWNLOAD_DIR"
+    file="${QBITTORRENT_CURRENT_DOWNLOAD_DIR}/${QB_UI_THEME}.qbtheme"
+    if ! download_file "$url" "$file"; then log_warn "theme download failed; using the built-in dark scheme"; return 0; fi
+    if [[ "$(sha256sum "$file" | cut -d' ' -f1)" != "$sha" ]]; then
+        log_warn "theme checksum mismatch (upstream changed?); NOT installed, using the built-in dark scheme"
+        return 0
+    fi
+    scan_downloaded_file "$file" || { log_warn "scan rejected the theme file; using the built-in dark scheme"; return 0; }
+    dest="${QB_CONF_DIR}/themes/${QB_UI_THEME}.qbtheme"
+    install -d -m 700 "$QB_CONF_DIR" "${QB_CONF_DIR}/themes"
+    install -m 644 "$file" "$dest"
+    QB_THEME_PATH="$dest"
+    log_success "theme installed: ${dest}"
+}
+
 # Writes a brand-new qBittorrent.conf. Python builds it so QSettings escaping is
 # exact (backslash-separated keys, \n inside values, QTime variants).
 write_config() {
@@ -711,6 +760,7 @@ write_config() {
     export QBC_CLEARNET_FILE="$QB_CLEARNET_TRACKERS_FILE" QBC_I2P_FILE="$QB_I2P_TRACKERS_FILE"
     export QBC_MAX_CONN="$T_MAX_CONN" QBC_MAX_CONN_T="$T_MAX_CONN_TORRENT" QBC_MAX_UP="$T_MAX_UPLOADS" QBC_MAX_UP_T="$T_MAX_UPLOADS_TORRENT"
     export QBC_ASYNC_IO="$T_ASYNC_IO" QBC_HASH="$T_HASH_THREADS" QBC_DISK_IO="$T_DISK_IO_TYPE" QBC_MEM="$T_MEM_LIMIT_MB" QBC_PREALLOC="$T_PREALLOC"
+    export QBC_THEME_PATH="$QB_THEME_PATH" QBC_COLOR_SCHEME="$QB_COLOR_SCHEME"
     export QBC_ACT_DL="$T_ACTIVE_DL" QBC_ACT_UL="$T_ACTIVE_UL" QBC_ACT_TOTAL="$T_ACTIVE_TOTAL" QBC_ACT_CHECK="$T_ACTIVE_CHECK"
 
     python3 - "$QB_CONF_FILE" <<'PY'
@@ -834,6 +884,10 @@ put(P, "Advanced\\DisableRecursiveDownload", True)
 put(P, "Advanced\\RecheckOnCompletion", True)
 put(P, "Advanced\\TrayIconStyle", "MonoDark")
 put(P, "Advanced\\useSystemIconTheme", False)
+put(P, "General\\UseCustomUITheme", bool(E["QBC_THEME_PATH"]))
+if E["QBC_THEME_PATH"]:
+    put(P, "General\\CustomUIThemePath", E["QBC_THEME_PATH"])
+put("Appearance", "ColorScheme", E["QBC_COLOR_SCHEME"])   # System | Light | Dark
 put(P, "General\\Locale", "en")
 put(P, "General\\MinimizeToTray", True)
 put(P, "General\\CloseToTrayNotified", True)
@@ -1138,6 +1192,10 @@ verify_setup() {
         v_expect 'Session\AnnounceToAllTrackers' true
         v_expect 'Session\BandwidthSchedulerEnabled' true
         v_expect 'Session\LSDEnabled' false
+        v_expect 'ColorScheme' "$QB_COLOR_SCHEME"
+        if [[ "$(qb_conf_get 'General\UseCustomUITheme')" == true ]]; then
+            [[ -f "$(qb_conf_get 'General\CustomUIThemePath')" ]] && v_ok "custom theme file present" || v_fail "custom theme file missing"
+        fi
         v_expect 'Session\DefaultSavePath' "$QB_COMPLETED_DIR"
         v_expect 'Session\TempPath' "$QB_INPROGRESS_DIR"
         [[ "$(qb_conf_get 'Session\AdditionalTrackers')" == *.i2p* ]] && v_ok "I2P trackers present" || v_fail "no I2P trackers in config"
@@ -1209,6 +1267,7 @@ main() {
     security_selinux
     configure_sandbox
     prepare_trackers
+    install_theme
     write_config
     migrate_torrent_state
     setup_mime
@@ -1263,6 +1322,9 @@ fi
 #   (1) interface binding, (2) OpenSnitch reject rule for anything not on the VPN or
 #   loopback, (3) the kill switch inside the Proton VPN app, which you enable yourself.
 #   A watchdog that kills qBittorrent when the tunnel drops was left out as redundant.
+# - Theme: .qbtheme files are Qt resource bundles (stylesheet.qss + config.json) with no
+#   code. Settings: Preferences\General\UseCustomUITheme / CustomUIThemePath and
+#   Appearance\ColorScheme (System|Light|Dark), both checked in qBittorrent's source.
 # - BleachBit keep list protects the torrent tree and qBittorrent config/resume data.
 ##################################################################################
 # Useful Links
@@ -1276,6 +1338,9 @@ fi
 # https://docs.clamav.net/manual/OnAccess.html
 # https://github.com/evilsocket/opensnitch/wiki/Rules
 # https://docs.bleachbit.org/cml/cleanerml.html
+# https://github.com/catppuccin/qbittorrent
+# https://github.com/dracula/qbittorrent
+# https://github.com/qbittorrent/qBittorrent/wiki/List-of-known-qBittorrent-themes
 # https://protonvpn.com/support/official-linux-vpn-fedora
 # https://docs.fedoraproject.org/en-US/quick-docs/selinux-getting-started/
 ##################################################################################
