@@ -167,7 +167,11 @@ QB_UI_THEME="${QB_UI_THEME:-catppuccin-mocha}"
 QB_THEME_PATH="" QB_COLOR_SCHEME="Dark"
 
 # ---- Misc ---------------------------------------------------------------------------
-QB_MIGRATE_TORRENT_STATE="${QB_MIGRATE_TORRENT_STATE:-true}" # keep your torrent list / seeding state
+QB_MIGRATE_TORRENT_STATE="${QB_MIGRATE_TORRENT_STATE:-true}" # keep the whole client state (torrents, categories, stats, cache)
+QB_KEEP_UI_STATE="${QB_KEEP_UI_STATE:-true}"   # keep column layout, sort order, window/dialog sizes
+QB_KEEP_COOKIES="${QB_KEEP_COOKIES:-true}"     # keep tracker-site login cookies (plain text in the config)
+QB_OLD_CONF_FILE=""                            # chosen by carry_over_state()
+QB_STATE_EXTRA_DIRS=()                         # host dirs existing torrents live in (found in resume data)
 QB_OPENSNITCH_RULES_DIR="${OPENSNITCH_RULES_DIR:-/etc/opensnitchd/rules}"
 QB_FIREWALLD_SERVICE="qbittorrent"
 QB_BLEACHBIT_CLEANER_FILE="qbittorrent_flatpak.xml"
@@ -621,7 +625,7 @@ configure_sandbox() {
         "--filesystem=${QB_TORRENTS_DIR}:rw"
     )
     local d
-    for d in "${QB_EXTRA_WRITE_DIRS[@]}"; do
+    for d in "${QB_EXTRA_WRITE_DIRS[@]}" "${QB_STATE_EXTRA_DIRS[@]}"; do
         [[ -d "$d" ]] && args+=("--filesystem=${d}:rw")
     done
     # System tray on KDE needs the StatusNotifier D-Bus name.
@@ -760,6 +764,7 @@ write_config() {
     export QBC_CLEARNET_FILE="$QB_CLEARNET_TRACKERS_FILE" QBC_I2P_FILE="$QB_I2P_TRACKERS_FILE"
     export QBC_MAX_CONN="$T_MAX_CONN" QBC_MAX_CONN_T="$T_MAX_CONN_TORRENT" QBC_MAX_UP="$T_MAX_UPLOADS" QBC_MAX_UP_T="$T_MAX_UPLOADS_TORRENT"
     export QBC_ASYNC_IO="$T_ASYNC_IO" QBC_HASH="$T_HASH_THREADS" QBC_DISK_IO="$T_DISK_IO_TYPE" QBC_MEM="$T_MEM_LIMIT_MB" QBC_PREALLOC="$T_PREALLOC"
+    export QBC_OLD_CONF="$QB_OLD_CONF_FILE" QBC_KEEP_UI="$QB_KEEP_UI_STATE" QBC_KEEP_COOKIES="$QB_KEEP_COOKIES"
     export QBC_THEME_PATH="$QB_THEME_PATH" QBC_COLOR_SCHEME="$QB_COLOR_SCHEME"
     export QBC_ACT_DL="$T_ACTIVE_DL" QBC_ACT_UL="$T_ACTIVE_UL" QBC_ACT_TOTAL="$T_ACTIVE_TOTAL" QBC_ACT_CHECK="$T_ACTIVE_CHECK"
 
@@ -898,33 +903,149 @@ put(P, "General\\StatusbarExternalIPDisplayed", True)
 put(P, "Scheduler\\start_time", qtime(E["QBC_SCHED_START"]))
 put(P, "Scheduler\\end_time", qtime(E["QBC_SCHED_END"]))
 
+# --- carry over UI state (and optionally cookies) from the previous config, as RAW lines so
+# QSettings binary values (@ByteArray header states, @Size) survive byte for byte. Keys that
+# this script sets are never overridden; only an allow-list of UI-only sections is copied.
+import re
+UI_SECTIONS = {"AboutDialog", "AddNewTorrentDialog", "AddTrackersDialog", "CookiesDialog",
+               "DownloadFromURLDialog", "GUI", "MainWindow", "OptionsDialog", "SpeedLimitDialog",
+               "TorrentOptionsDialog", "TorrentProperties", "TrackerEntriesDialog", "TransferList"}
+PREF_UI = re.compile(r"^(Downloads\\DblClOnTor(Dl|Fn)|General\\(SpeedInTitleBar|HideZeroValues|"
+                     r"HideZeroComboValues|RefreshInterval|ShowFiltersSidebar|ToolbarTextPosition))$")
+extra = {}
+old = E.get("QBC_OLD_CONF", "")
+if old and os.path.isfile(old):
+    mine = {sec: {k for k, _ in items} for sec, items in sections.items()}
+    keep_ui, keep_cookies = E["QBC_KEEP_UI"] == "true", E["QBC_KEEP_COOKIES"] == "true"
+    cur = None
+    with open(old, encoding="utf-8", errors="surrogateescape") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            m = re.match(r"^\[(.+)\]$", line)
+            if m:
+                cur = m.group(1); continue
+            if cur is None or "=" not in line:
+                continue
+            key = line.split("=", 1)[0]
+            if key in mine.get(cur, set()):
+                continue
+            take = (keep_ui and (cur in UI_SECTIONS or (cur == "Preferences" and PREF_UI.match(key)))) \
+                or (keep_cookies and cur == "Network" and key == "Cookies")
+            if take:
+                extra.setdefault(cur, []).append(line)
+
 fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w") as fh:
-    for name, items in sections.items():
+with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
+    for name in list(sections) + [n for n in extra if n not in sections]:
         fh.write("[%s]\n" % name)
-        for k, v in items:
+        for k, v in sections.get(name, []):
             fh.write("%s=%s\n" % (k, fmt(v)))
+        for line in extra.get(name, []):
+            fh.write(line + "\n")
         fh.write("\n")
 PY
     chmod 600 "$QB_CONF_FILE"
     log_success "wrote ${QB_CONF_FILE}"
 }
 
-# Keeps your torrent list and seeding state (not configuration) by copying the
-# resume data out of the backup. Paths inside it are unchanged because the sandbox
-# sees the Torrents dir at the same location.
-migrate_torrent_state() {
+# Prints the host directories that existing torrents, categories and watch folders point
+# at (resume data is bencoded; categories/watched_folders are JSON). The sandbox must be able
+# to see them, otherwise those torrents would come back as "missing files".
+scan_state_dirs() { # <data dir> <config dir>
+    python3 - "$1" "$2" <<'PY'
+import glob, json, os, sys
+data, cfg = sys.argv[1:3]
+
+def bdecode(b, i=0):
+    c = b[i:i + 1]
+    if c == b"i":
+        j = b.index(b"e", i); return int(b[i + 1:j]), j + 1
+    if c == b"l":
+        i += 1; out = []
+        while b[i:i + 1] != b"e":
+            v, i = bdecode(b, i); out.append(v)
+        return out, i + 1
+    if c == b"d":
+        i += 1; out = {}
+        while b[i:i + 1] != b"e":
+            k, i = bdecode(b, i); v, i = bdecode(b, i); out[k] = v
+        return out, i + 1
+    j = b.index(b":", i); n = int(b[i:j])
+    return b[j + 1:j + 1 + n], j + 1 + n
+
+found = set()
+for f in glob.glob(os.path.join(data, "BT_backup", "*.fastresume")):
+    try:
+        d, _ = bdecode(open(f, "rb").read())
+    except Exception:
+        continue
+    for k in (b"qBt-savePath", b"save_path", b"qBt-downloadPath"):
+        v = d.get(k)
+        if isinstance(v, bytes) and v:
+            found.add(v.decode("utf-8", "surrogateescape"))
+for name, keyfn in (("categories.json", lambda d: [x.get("save_path", "") for x in d.values()] + [x.get("download_path", "") or "" for x in d.values()]),
+                    ("watched_folders.json", lambda d: list(d.keys()))):
+    try:
+        found.update(keyfn(json.load(open(os.path.join(cfg, name)))))
+    except Exception:
+        pass
+for p in sorted(found):
+    if p.startswith("/") and os.path.isdir(p):
+        print(os.path.normpath(p))
+PY
+}
+
+# Restores the complete client state from the backup taken in this run, so a re-run (or the
+# first switch from the dnf package) leaves everything as it was: torrent list and progress,
+# categories, watch folders, lifetime stats, cache. The freshly generated qBittorrent.conf is
+# the only thing NOT copied; write_config() merges the UI-state keys of the old one into it.
+# The source is whichever setup (old dnf dirs or an existing Flatpak) was used last.
+# Files in the Torrents directory are never touched by this script.
+carry_over_state() {
     [[ "$QB_MIGRATE_TORRENT_STATE" == true ]] || return 0
-    log_header "Carrying over torrent state"
-    local root="$QBITTORRENT_CURRENT_BACKUP_DIR" cand src="" item
-    for cand in "${root}${HOME_DIR}/.local/share/qBittorrent" "${root}${QB_DATA_DIR}"; do
-        if [[ -d "${cand}/BT_backup" || -f "${cand}/torrents.db" ]]; then src="$cand"; break; fi
+    log_header "Carrying over client state"
+    local root="$QBITTORRENT_CURRENT_BACKUP_DIR" best_cfg="" best_data="" best_cache="" best_time=0 t
+    local -a cfgs=("${root}${QB_CONF_DIR}" "${root}${HOME_DIR}/.config/qBittorrent")
+    local -a datas=("${root}${QB_DATA_DIR}" "${root}${HOME_DIR}/.local/share/qBittorrent")
+    local -a caches=("${root}${QB_FLATPAK_DIR}/cache/qBittorrent" "${root}${HOME_DIR}/.cache/qBittorrent")
+    local i
+    for i in 0 1; do
+        t=0
+        [[ -f "${cfgs[i]}/qBittorrent.conf" ]] && t="$(stat -c %Y "${cfgs[i]}/qBittorrent.conf")"
+        if ((t > best_time)); then best_time="$t"; best_cfg="${cfgs[i]}"; best_data="${datas[i]}"; best_cache="${caches[i]}"; fi
     done
-    [[ -n "$src" ]] || { log_info "no previous torrent state found"; return 0; }
-    for item in BT_backup torrents.db torrents.db-wal torrents.db-shm qBittorrent-data.conf; do
-        [[ -e "${src}/${item}" ]] && cp -a "${src}/${item}" "${QB_DATA_DIR}/"
-    done
-    log_success "torrent list restored from ${src}"
+    # No config found but resume data exists (e.g. config was deleted): use the data dir alone.
+    if [[ -z "$best_data" ]]; then
+        for i in 0 1; do [[ -d "${datas[i]}/BT_backup" ]] && { best_data="${datas[i]}"; best_cfg="${cfgs[i]}"; best_cache="${caches[i]}"; break; }; done
+    fi
+    if [[ -z "$best_data" && -z "$best_cfg" ]]; then log_info "no previous state found; starting empty"; return 0; fi
+
+    install -d -m 700 "$QB_CONF_DIR" "$QB_DATA_DIR" "${QB_FLATPAK_DIR}/cache/qBittorrent"
+    # config dir: everything except the regenerated config file and the theme folder
+    if [[ -d "$best_cfg" ]]; then
+        find "$best_cfg" -mindepth 1 -maxdepth 1 ! -name qBittorrent.conf ! -name themes -exec cp -a {} "$QB_CONF_DIR/" \;
+        [[ -f "${best_cfg}/qBittorrent.conf" ]] && QB_OLD_CONF_FILE="${best_cfg}/qBittorrent.conf"
+    fi
+    [[ -d "$best_data" ]] && cp -a "${best_data}/." "$QB_DATA_DIR/"
+    [[ -d "$best_cache" ]] && cp -a "${best_cache}/." "${QB_FLATPAK_DIR}/cache/qBittorrent/"
+
+    local n=0
+    [[ -d "${QB_DATA_DIR}/BT_backup" ]] && n="$(find "${QB_DATA_DIR}/BT_backup" -name '*.fastresume' | wc -l)"
+    log_success "restored ${n} torrent(s) with resume data from ${best_data#"$root"}"
+    [[ -f "${QB_DATA_DIR}/torrents.db" ]] && log_info "SQLite resume storage found; save paths inside it are not scanned for sandbox access"
+
+    # Make sure the sandbox can see wherever existing torrents are stored.
+    local d covered
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        covered=false
+        [[ "$d" == "$QB_TORRENTS_DIR" || "$d" == "$QB_TORRENTS_DIR"/* ]] && covered=true
+        case "$d" in "/" | "/home" | "$HOME_DIR") log_warn "not granting broad directory ${d} to the sandbox"; covered=true ;; esac
+        if [[ "$covered" == false ]]; then
+            QB_STATE_EXTRA_DIRS+=("$d")
+            log_info "existing torrents use ${d}: it will be added to the sandbox"
+        fi
+    done < <(scan_state_dirs "$QB_DATA_DIR" "$QB_CONF_DIR" | sort -u)
 }
 
 ##################################################################################
@@ -1208,6 +1329,11 @@ verify_setup() {
         v_fail "config missing: ${QB_CONF_FILE}"
     fi
 
+    if [[ -d "${QB_DATA_DIR}/BT_backup" ]]; then
+        v_ok "$(find "${QB_DATA_DIR}/BT_backup" -name '*.fastresume' | wc -l) torrent(s) in resume data"
+    else
+        log_info "no resume data yet (empty client or SQLite storage)"
+    fi
     for d in "$QB_COMPLETED_DIR" "$QB_INPROGRESS_DIR" "$QB_APP_LOG_DIR" "$QB_TORRENTFILES_DONE_DIR" "$QB_TORRENTFILES_INPROGRESS_DIR"; do
         if [[ -d "$d" ]]; then
             perms="$(stat -c '%U %a' "$d")"
@@ -1264,12 +1390,12 @@ main() {
     reset_old_setup
     install_flatpak_app
     prepare_directories
+    carry_over_state        # before the sandbox: it discovers extra directories to grant
     security_selinux
     configure_sandbox
     prepare_trackers
     install_theme
     write_config
-    migrate_torrent_state
     setup_mime
     setup_bleachbit
     security_firewalld
@@ -1310,8 +1436,12 @@ fi
 #   so a per-app NextDNS identity is impossible. The system-wide resolver is used.
 # - Local VPN binds libtorrent to the tunnel interface by name. Proton port forwarding
 #   needs a helper that rotates the listening port; not included.
-# - Torrent list/seeding state is carried over; every setting is rebuilt from scratch.
-#   The old tracker-site cookies are dropped (they remain in the backup).
+# - State is carried over on every run (first switch from dnf, and plain re-runs): torrent
+#   list and progress (BT_backup), categories, watch folders, stats, cache. Every SETTING is
+#   rebuilt from scratch; only UI layout keys and (optionally) tracker cookies are merged in
+#   from the old config. Cookies are plain-text session tokens: QB_KEEP_COOKIES=false drops them.
+# - Directories that existing torrents use outside the Torrents dir are found in the resume
+#   data and added to the sandbox automatically (logged). Broad ones ($HOME, /home, /) never are.
 # - Helpers dnf_install_packages / backup_* are assumed to escalate with sudo themselves.
 # - Verified against qBittorrent's sessionimpl.cpp: the I2P keys are I2P/Address and
 #   I2P/Port (not SamHost/SamPort); Encryption 0 = prefer, 1 = require, 2 = disable.
