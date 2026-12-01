@@ -142,13 +142,16 @@ QB_STATIC_CLEARNET_TRACKERS=(
     "udp://opentracker.io:6969/announce"
     "https://tracker.tamersunion.org:443/announce"
 )
+# Matches ngosang's current I2P list; dead names from older lists were dropped.
 QB_STATIC_I2P_TRACKERS=(
     "http://opentracker.dg2.i2p:80/a"
     "http://opentracker.r4sas.i2p:80/a"
     "http://opentracker.fattydove.i2p:80/a"
     "http://opentracker.skank.i2p:80/a"
-    "http://opentracker.simp.i2p:80/a"
-    "http://opentracker.eeptorrent.i2p:80/a"
+    "http://kyu.i2p:80/a"
+    "http://tracker.insulaocculta.i2p:80/a"
+    "http://freetracker.i2p:7331/announce"
+    "http://yet-another-public-tracker.i2p:80/announce"
 )
 
 # ---- Optional local VPN (--use-local-vpn) ----------------------------------------
@@ -172,7 +175,7 @@ CPU_IS_ULV="" CONNECTION_TYPE="" INPROGRESS_ROTATIONAL="" INPROGRESS_FSTYPE=""
 # Tuned values computed by compute_tuning().
 T_MAX_CONN="" T_MAX_CONN_TORRENT="" T_MAX_UPLOADS="" T_MAX_UPLOADS_TORRENT=""
 T_ASYNC_IO="" T_HASH_THREADS="" T_DISK_IO_TYPE="" T_MEM_LIMIT_MB="" T_PREALLOC=""
-T_ACTIVE_DL="" T_ACTIVE_UL="" T_ACTIVE_TOTAL=""
+T_ACTIVE_DL="" T_ACTIVE_UL="" T_ACTIVE_TOTAL="" T_ACTIVE_CHECK=""
 QB_CLEARNET_TRACKERS_FILE="" QB_I2P_TRACKERS_FILE=""
 QB_FIREWALLD_RELOAD_NEEDED=false
 VERIFY_FAILS=0 VERIFY_WARNS=0
@@ -364,12 +367,14 @@ compute_tuning() {
     # fewer I/O threads, a single hashing thread, preallocate to limit fragmentation.
     if [[ "$INPROGRESS_ROTATIONAL" == true ]]; then
         T_ASYNC_IO=4; T_HASH_THREADS=1
+        T_ACTIVE_CHECK=1 # one recheck at a time: parallel rechecks on an HDD are seek storms
         T_ACTIVE_DL="$(clamp "$T_ACTIVE_DL" 1 3)"
         T_ACTIVE_UL="$(clamp "$T_ACTIVE_UL" 1 4)"
         T_ACTIVE_TOTAL="$(clamp "$T_ACTIVE_TOTAL" 1 7)"
     else
         T_ASYNC_IO="$(clamp $((CPU_CORES * 2)) 4 16)"
         T_HASH_THREADS="$(clamp $((CPU_CORES / 2)) 1 4)"
+        T_ACTIVE_CHECK="$(clamp $((CPU_CORES / 2)) 1 4)"
     fi
     if [[ "$CPU_IS_ULV" == true ]]; then T_HASH_THREADS=1; fi
 
@@ -379,7 +384,7 @@ compute_tuning() {
         ext2/ext3 | ext4 | xfs) [[ "$INPROGRESS_ROTATIONAL" == true ]] && T_PREALLOC=true || T_PREALLOC=false ;;
         *) T_PREALLOC=false ;;
     esac
-    log_info "tuning: conns=${T_MAX_CONN}/${T_MAX_CONN_TORRENT} uploads=${T_MAX_UPLOADS}/${T_MAX_UPLOADS_TORRENT} io-threads=${T_ASYNC_IO} hash-threads=${T_HASH_THREADS} disk-io=${T_DISK_IO_TYPE} prealloc=${T_PREALLOC} active=${T_ACTIVE_DL}/${T_ACTIVE_UL}/${T_ACTIVE_TOTAL}"
+    log_info "tuning: conns=${T_MAX_CONN}/${T_MAX_CONN_TORRENT} uploads=${T_MAX_UPLOADS}/${T_MAX_UPLOADS_TORRENT} io-threads=${T_ASYNC_IO} hash-threads=${T_HASH_THREADS} disk-io=${T_DISK_IO_TYPE} prealloc=${T_PREALLOC} active=${T_ACTIVE_DL}/${T_ACTIVE_UL}/${T_ACTIVE_TOTAL} checking=${T_ACTIVE_CHECK}"
 }
 
 ##################################################################################
@@ -406,6 +411,14 @@ vpn_find_interface() {
     return 0
 }
 
+# Public exit IP as seen by Proton's own endpoint; optional interface to send the request through.
+vpn_exit_ip() {
+    local -a via=()
+    [[ -n "${1:-}" ]] && via=(--interface "$1")
+    curl "${via[@]}" -fsS --max-time 15 "$QB_VPN_CHECK_URL" 2>/dev/null |
+        python3 -c 'import json,sys; print(json.load(sys.stdin).get("IP",""))' 2>/dev/null || true
+}
+
 # Makes you connect, waits for the tunnel, proves traffic flows through it.
 # Runs BEFORE any change so a failed VPN leaves the system untouched.
 vpn_gate() {
@@ -415,6 +428,11 @@ vpn_gate() {
     if ! rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -iE '^proton-?vpn' | grep -viqE 'release'; then
         log_die "No Proton VPN app rpm found. Install the official rpm first (see Useful Links)."
     fi
+    # Baseline BEFORE connecting (only the router VPN is active now): after connecting,
+    # the tunnel must show a different exit IP or it is not doing anything.
+    local baseline_ip
+    baseline_ip="$(vpn_exit_ip)"
+    [[ -n "$baseline_ip" ]] && log_info "exit IP before connecting: ${baseline_ip}"
     if [[ -t 0 ]]; then
         log_warn "Open the Proton VPN app and connect now (pick a P2P-capable server)."
         read -r -p "Press ENTER once the app shows 'Connected'... " _
@@ -437,6 +455,16 @@ vpn_gate() {
     info="$(curl --interface "$dev" -fsS --max-time 20 "$QB_VPN_CHECK_URL" 2>/dev/null)" ||
         log_die "Interface '${dev}' is up but no traffic passes through it. Reconnect and retry."
     log_success "Tunnel '${dev}' works: $(printf '%s' "$info" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("IP","?"), d.get("Country","?"), d.get("ISP","?"))' 2>/dev/null || echo 'details unavailable')"
+    local tunnel_ip
+    tunnel_ip="$(vpn_exit_ip "$dev")"
+    if [[ -n "$baseline_ip" && "$tunnel_ip" == "$baseline_ip" ]]; then
+        log_warn "exit IP did not change after connecting; the tunnel may be pass-through only"
+    fi
+    if ip route get 1.1.1.1 2>/dev/null | grep -q "dev ${dev}"; then
+        log_success "default route goes through ${dev}"
+    else
+        log_info "default route is not ${dev} (split tunnel); only qBittorrent is forced through it"
+    fi
     QB_VPN_INTERFACE="$dev"
     log_info "qBittorrent will be bound to '${QB_VPN_INTERFACE}': if the VPN drops, it has no route and stalls (fail-closed)."
     log_info "Also enable the kill switch inside the Proton VPN app for everything else."
@@ -683,7 +711,7 @@ write_config() {
     export QBC_CLEARNET_FILE="$QB_CLEARNET_TRACKERS_FILE" QBC_I2P_FILE="$QB_I2P_TRACKERS_FILE"
     export QBC_MAX_CONN="$T_MAX_CONN" QBC_MAX_CONN_T="$T_MAX_CONN_TORRENT" QBC_MAX_UP="$T_MAX_UPLOADS" QBC_MAX_UP_T="$T_MAX_UPLOADS_TORRENT"
     export QBC_ASYNC_IO="$T_ASYNC_IO" QBC_HASH="$T_HASH_THREADS" QBC_DISK_IO="$T_DISK_IO_TYPE" QBC_MEM="$T_MEM_LIMIT_MB" QBC_PREALLOC="$T_PREALLOC"
-    export QBC_ACT_DL="$T_ACTIVE_DL" QBC_ACT_UL="$T_ACTIVE_UL" QBC_ACT_TOTAL="$T_ACTIVE_TOTAL"
+    export QBC_ACT_DL="$T_ACTIVE_DL" QBC_ACT_UL="$T_ACTIVE_UL" QBC_ACT_TOTAL="$T_ACTIVE_TOTAL" QBC_ACT_CHECK="$T_ACTIVE_CHECK"
 
     python3 - "$QB_CONF_FILE" <<'PY'
 import os, struct, sys
@@ -776,6 +804,7 @@ put(B, S + "QueueingSystemEnabled", True)
 put(B, S + "MaxActiveDownloads", int(E["QBC_ACT_DL"]))
 put(B, S + "MaxActiveUploads", int(E["QBC_ACT_UL"]))
 put(B, S + "MaxActiveTorrents", int(E["QBC_ACT_TOTAL"]))
+put(B, S + "MaxActiveCheckingTorrents", int(E["QBC_ACT_CHECK"]))
 put(B, S + "IgnoreSlowTorrentsForQueueing", True)
 
 put("Application", "FileLogger\\Enabled", True)
@@ -788,6 +817,7 @@ put("Application", "FileLogger\\MaxSizeBytes", 66560)
 put("Application", "MemoryWorkingSetLimit", int(E["QBC_MEM"]))
 put("Application", "GUI\\Notifications\\TorrentAdded", False)
 
+put("GUI", "DownloadTrackerFavicon", False)   # no extra requests to tracker sites
 put("Core", "AutoDeleteAddedTorrentFile", "Never")
 put("LegalNotice", "Accepted", True)
 put("Meta", "MigrationVersion", 8)
@@ -882,6 +912,7 @@ setup_bleachbit() {
 <cleaner id="qbittorrent_flatpak" os="linux">
   <label>qBittorrent (Flatpak)</label>
   <description>BitTorrent client</description>
+  <running type="exe">qbittorrent</running>
   <option id="logs">
     <label>Logs</label>
     <description>Delete qBittorrent application log files</description>
@@ -896,7 +927,54 @@ setup_bleachbit() {
 XML
         chmod 644 "${t}/${QB_BLEACHBIT_CLEANER_FILE}"
         log_success "cleaner written to ${t}"
+        bleachbit_keep_list "$(dirname "$t")/bleachbit.ini"
     done
+}
+
+# BleachBit "keep list": paths no cleaner (or free-space wipe) may ever touch. Protects
+# the torrent tree and qBittorrent's config/resume data from other cleaners.
+# Format per BleachBit's Options.py: [whitelist/paths] with N_type=folder, N_path=<abs path>.
+bleachbit_keep_list() { # <path to bleachbit.ini>
+    # dnf BleachBit runs as "python3 /usr/bin/bleachbit"; the Flatpak shows up in `flatpak ps`.
+    if pgrep -f '(^|/)bleachbit( |$)' >/dev/null 2>&1 ||
+        flatpak ps --columns=application 2>/dev/null | grep -qx org.bleachbit.BleachBit; then
+        log_warn "BleachBit is running and would overwrite its settings on exit; keep list skipped (re-run with it closed)"
+        return 0
+    fi
+    python3 - "$1" "$QB_TORRENTS_DIR" "$QB_CONF_DIR" "$QB_DATA_DIR" <<'PY'
+import configparser, json, os, re, sys
+ini, *paths = sys.argv[1:]
+cp = configparser.ConfigParser(interpolation=None)
+cp.optionxform = str
+if os.path.exists(ini):
+    cp.read(ini, encoding="utf-8")
+sec = "whitelist/paths"
+if not cp.has_section(sec):
+    cp.add_section(sec)
+known, nxt = set(), 0
+for opt in cp.options(sec):
+    m = re.match(r"^(\d+)_(type|path)$", opt)
+    if not m:
+        continue
+    nxt = max(nxt, int(m.group(1)) + 1)
+    if m.group(2) == "path":
+        v = cp.get(sec, opt)
+        known.add(json.loads(v) if v.startswith('"') else v)
+added = 0
+for p in paths:
+    p = os.path.abspath(p)
+    if p not in known:
+        cp.set(sec, "%d_type" % nxt, "folder")
+        cp.set(sec, "%d_path" % nxt, p)
+        nxt += 1
+        added += 1
+os.makedirs(os.path.dirname(ini), exist_ok=True)
+tmp = ini + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    cp.write(fh)
+os.replace(tmp, ini)
+print("BleachBit keep list: %d path(s) added" % added)
+PY
 }
 
 ##################################################################################
@@ -957,7 +1035,7 @@ security_opensnitch() {
         opensnitch_write_rule_conditions qbittorrent-allow-vpn allow true "qBittorrent via VPN interface only" \
             "$cond_path" "$cond_env" "iface.out,regexp,^(${QB_VPN_INTERFACE}|lo)\$" ||
             log_die "could not write OpenSnitch allow rule"
-        opensnitch_write_rule_conditions qbittorrent-deny-off-vpn deny false "qBittorrent anywhere else (VPN down)" "$cond_path"
+        opensnitch_write_rule_conditions qbittorrent-reject-off-vpn reject false "qBittorrent anywhere else (VPN down)" "$cond_path"
     else
         opensnitch_write_rule_conditions qbittorrent-allow allow false "qBittorrent outbound" "$cond_path" "$cond_env"
     fi
@@ -978,6 +1056,19 @@ security_selinux() {
     else
         log_success "labels fine (${ctx}); no policy changes required"
     fi
+    # A torrent root outside $HOME would get generic labels; label it like $HOME instead.
+    if [[ "$QB_TORRENTS_DIR" != "${HOME_DIR}"/* ]] && have_cmd semanage; then
+        if ! sudo semanage fcontext -l 2>/dev/null | grep -qF "$QB_TORRENTS_DIR"; then
+            sudo semanage fcontext -a -e "$HOME_DIR" "${QB_TORRENTS_DIR}(/.*)?"
+        fi
+        sudo restorecon -R "$QB_TORRENTS_DIR"
+    fi
+    # Report real denials instead of guessing.
+    if have_cmd ausearch; then
+        local avc
+        avc="$(sudo ausearch -m avc -ts recent 2>/dev/null | grep -i -m1 qbittorrent || true)"
+        if [[ -n "$avc" ]]; then log_warn "recent SELinux denial mentions qBittorrent: ${avc}"; else log_success "no recent AVC denials for qBittorrent"; fi
+    fi
 }
 
 apply_firewalld_reload() {
@@ -997,6 +1088,16 @@ v_expect() { # <key> <expected>
     if [[ "$got" == "$2" ]]; then v_ok "$1 = $2"; else v_fail "$1 is '${got}', expected '$2'"; fi
 }
 
+# True if an I2P SAM bridge answers a HELLO on host:port (an open port proves less).
+i2p_sam_handshake() { # <host> <port>
+    (
+        exec 3<>"/dev/tcp/$1/$2" || exit 1
+        printf 'HELLO VERSION MIN=3.0 MAX=3.1\n' >&3
+        read -r -t 5 reply <&3 || exit 1
+        [[ "$reply" == *"RESULT=OK"* ]]
+    ) 2>/dev/null
+}
+
 verify_clamav() {
     local f inc ex covered=false overlap=false
     local -a incs=() excs=()
@@ -1014,6 +1115,12 @@ verify_clamav() {
     if [[ "$covered" == true ]]; then v_ok "ClamAV on-access covers ${QB_COMPLETED_DIR}"; else v_warn "ClamAV on-access paths do not cover ${QB_COMPLETED_DIR}"; fi
     if [[ "$overlap" == true ]]; then v_warn "ClamAV on-access also covers InProgress; add OnAccessExcludePath ${QB_INPROGRESS_DIR}"; else v_ok "InProgress is not on-access scanned"; fi
     pgrep -x clamonacc >/dev/null 2>&1 && v_ok "clamonacc is running" || v_warn "clamonacc is not running"
+    systemctl is-active --quiet clamd@scan.service 2>/dev/null && v_ok "clamd@scan is active" || v_warn "clamd@scan is not active"
+    if grep -qhiE '^[[:space:]]*OnAccessPrevention[[:space:]]+(yes|true)' /etc/clamd.d/*.conf /etc/clamav/clamd.conf 2>/dev/null; then
+        log_info "OnAccessPrevention is on: opening an infected file is blocked until it is scanned"
+    else
+        log_info "OnAccessPrevention is off: on-access scanning detects and reports, it does not block"
+    fi
 }
 
 verify_setup() {
@@ -1063,7 +1170,8 @@ verify_setup() {
     mimeapps_check_default "$QB_DESKTOP_ID" application/x-bittorrent x-scheme-handler/magnet && v_ok "MIME defaults set" || v_fail "MIME defaults not set"
     [[ -z "$(find "${HOME_DIR}/.config/autostart" -maxdepth 1 -iname '*qbittorrent*' 2>/dev/null)" ]] && v_ok "no autostart entry" || v_fail "autostart entry exists"
 
-    if ss -ltnH "( sport = :${QB_I2P_PORT} )" 2>/dev/null | grep -q .; then v_ok "I2P SAM bridge listening on :${QB_I2P_PORT}"; else v_warn "nothing listens on :${QB_I2P_PORT}: enable [sam] in i2pd.conf and start i2pd, otherwise no I2P peers"; fi
+    systemctl is-active --quiet i2pd 2>/dev/null && v_ok "i2pd service is active" || v_warn "i2pd service is not active"
+    if i2p_sam_handshake "$QB_I2P_HOST" "$QB_I2P_PORT"; then v_ok "I2P SAM bridge answers on ${QB_I2P_HOST}:${QB_I2P_PORT}"; else v_warn "no SAM answer on ${QB_I2P_HOST}:${QB_I2P_PORT}: enable [sam] in i2pd.conf and start i2pd, otherwise no I2P peers"; fi
     verify_clamav
     if opensnitch_is_present; then ls "$QB_OPENSNITCH_RULES_DIR"/qbittorrent-*.json >/dev/null 2>&1 && v_ok "OpenSnitch rules present" || v_fail "OpenSnitch rules missing"; fi
     if have_cmd selinuxenabled && selinuxenabled; then v_ok "SELinux $(getenforce); label $(stat -c %C "$QB_TORRENTS_DIR" 2>/dev/null)"; fi
@@ -1146,6 +1254,16 @@ fi
 # - Torrent list/seeding state is carried over; every setting is rebuilt from scratch.
 #   The old tracker-site cookies are dropped (they remain in the backup).
 # - Helpers dnf_install_packages / backup_* are assumed to escalate with sudo themselves.
+# - Verified against qBittorrent's sessionimpl.cpp: the I2P keys are I2P/Address and
+#   I2P/Port (not SamHost/SamPort); Encryption 0 = prefer, 1 = require, 2 = disable.
+# - MaxActiveCheckingTorrents defaults to 1 and stays 1 on a spinning disk; values like
+#   8-10 only make sense on SSDs, since RecheckOnCompletion re-reads every finished file.
+# - Binding to an interface is enforced at socket level, but it is not a firewall:
+#   DNS lookups still use the system resolver. Layers used in --use-local-vpn mode:
+#   (1) interface binding, (2) OpenSnitch reject rule for anything not on the VPN or
+#   loopback, (3) the kill switch inside the Proton VPN app, which you enable yourself.
+#   A watchdog that kills qBittorrent when the tunnel drops was left out as redundant.
+# - BleachBit keep list protects the torrent tree and qBittorrent config/resume data.
 ##################################################################################
 # Useful Links
 ##################################################################################
