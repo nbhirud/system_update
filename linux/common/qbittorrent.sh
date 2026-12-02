@@ -1230,7 +1230,8 @@ setup_bleachbit() {
 XML
         chmod 644 "${t}/${QB_BLEACHBIT_CLEANER_FILE}"
         log_success "cleaner written to ${t}"
-        bleachbit_keep_list "$(dirname "$t")/bleachbit.ini"
+        bleachbit_keep_list "$(dirname "$t")/bleachbit.ini" ||
+            log_warn "BleachBit keep list not applied (the cleaner itself is installed); the rest of the setup continues"
     done
 }
 
@@ -1245,12 +1246,23 @@ bleachbit_keep_list() { # <path to bleachbit.ini>
         return 0
     fi
     python3 - "$1" "$QB_TORRENTS_DIR" "$QB_CONF_DIR" "$QB_DATA_DIR" <<'PY'
-import configparser, json, os, re, sys
+import configparser, json, os, re, shutil, sys
 ini, *paths = sys.argv[1:]
+# BleachBit reads and writes this file as utf-8-sig (a BOM before "[bleachbit]"), so do the same;
+# plain utf-8 fails with "File contains no section headers".
+ENC = dict(encoding="utf-8-sig", errors="surrogateescape")
 cp = configparser.ConfigParser(interpolation=None)
 cp.optionxform = str
 if os.path.exists(ini):
-    cp.read(ini, encoding="utf-8")
+    try:
+        with open(ini, **ENC) as fh:
+            cp.read_file(fh)
+    except configparser.Error as exc:
+        # Never rewrite a file that cannot be understood: BleachBit's settings must stay intact.
+        print("BleachBit keep list skipped, cannot parse %s: %s" % (ini, exc), file=sys.stderr)
+        sys.exit(1)
+if not cp.has_section("bleachbit"):
+    cp.add_section("bleachbit")   # BleachBit's own main section; present in files it creates itself
 sec = "whitelist/paths"
 if not cp.has_section(sec):
     cp.add_section(sec)
@@ -1273,8 +1285,10 @@ for p in paths:
         added += 1
 os.makedirs(os.path.dirname(ini), exist_ok=True)
 tmp = ini + ".tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
+with open(tmp, "w", **ENC) as fh:
     cp.write(fh)
+if os.path.exists(ini):
+    shutil.copymode(ini, tmp)
 os.replace(tmp, ini)
 print("BleachBit keep list: %d path(s) added" % added)
 PY
