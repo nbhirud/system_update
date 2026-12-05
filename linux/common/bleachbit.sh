@@ -17,6 +17,8 @@
 #
 # Runs as root; if started as a normal user it re-executes itself through sudo.
 #
+# Other option: --debug  trace every command (set -x) when troubleshooting.
+#
 # Sample calls (assuming the caller uses the same variable names):
 #   (a) every option:
 #       ./bleachbit.sh --real-user "$REAL_USER" --filename-timestamp "$FILENAME_TIMESTAMP"
@@ -36,6 +38,7 @@ set -Eeuo pipefail
 ##################################################################################
 ORIGINAL_ARGS=("$@")
 VERIFY_ONLY=false
+DEBUG=false
 
 usage() {
     sed -n '/^# Overview and Usage/,/^# NOTE on/p' "$0" | sed '1d;$d' | sed 's/^# \{0,1\}//'
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
         --filename-timestamp)   FILENAME_TIMESTAMP="${2:?--filename-timestamp needs a value}"; shift 2 ;;
         --filename-timestamp=*) FILENAME_TIMESTAMP="${1#*=}"; shift ;;
         --verify-setup)         VERIFY_ONLY=true; shift ;;
+        --debug)                DEBUG=true; shift ;;
         -h|--help)              usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
@@ -92,6 +96,9 @@ if [ "${REAL_USER}" = "root" ] || [ -z "${HOME_DIR}" ]; then
 fi
 REAL_GROUP="$(id -gn "${REAL_USER}")"
 ROOT_HOME="$(getent passwd root | cut -d: -f6)"
+# sudo may keep the caller's HOME. A root-run bleachbit would then create
+# root-owned files inside the USER's ~/.config/bleachbit, so pin HOME to root's.
+export HOME="${ROOT_HOME}"
 
 # Helpers (source). helper_logging provides log_header/info/success/warn/error/die.
 # shellcheck source=/dev/null
@@ -102,6 +109,7 @@ source "${HELPER_DIR}/helper_bleachbit.sh"
 
 # Logging: terminal keeps its colors, the log file gets the same text without
 # color codes. Done after sourcing helper_logging so it has already chosen colors.
+if ${DEBUG}; then set -x; fi
 mkdir -p "${BLEACHBIT_CURRENT_LOG_DIR}"
 BLEACHBIT_LOG_FILE="${BLEACHBIT_CURRENT_LOG_DIR}/bleachbit_setup.log"
 exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "${BLEACHBIT_LOG_FILE}")) 2>&1
@@ -113,6 +121,7 @@ trap 'log_error "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 # Updater location. Must be root-owned and NOT inside a user-writable directory,
 # because a root timer executes it (a user-writable script run by root is a
 # privilege-escalation hole).
+KEEP_DOWNLOADS=10                          # archived RPM directories to keep (0 = keep all)
 UPDATER_PATH="/usr/local/libexec/bleachbit-update"
 UPDATER_UNIT_NAME="bleachbit-update"
 UPDATER_TIMER_CALENDAR="weekly"           # systemd OnCalendar= value
@@ -187,6 +196,26 @@ check_warn() { WARN_COUNT=$((WARN_COUNT + 1)); log_warn    "WARN: $*"; }
 bleachbit_as_user() {
     runuser -u "${REAL_USER}" -- env HOME="${HOME_DIR}" XDG_CONFIG_HOME="${HOME_DIR}/.config" \
         XDG_CACHE_HOME="${HOME_DIR}/.cache" bleachbit "$@"
+}
+
+# Fail early, with the full list, instead of halfway through the setup.
+require_commands() {
+    local missing=() c
+    for c in curl gpg rpm rpmkeys dnf python3 systemctl runuser clamscan install awk sed grep; do
+        command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+    done
+    [ "${#missing[@]}" -eq 0 ] || log_die "Missing required commands: ${missing[*]}"
+}
+
+# Keep only the newest KEEP_DOWNLOADS archived download directories.
+prune_old_downloads() {
+    local d
+    [[ "${KEEP_DOWNLOADS}" =~ ^[0-9]+$ ]] && [ "${KEEP_DOWNLOADS}" -gt 0 ] || return 0
+    while IFS= read -r d; do
+        [ -n "$d" ] && [ "$d" != "${BLEACHBIT_CURRENT_DOWNLOADS_DIR}" ] || continue
+        rm -rf -- "$d" && log_info "pruned old download dir: ${d}"
+    done < <(find "${BLEACHBIT_DOWNLOADS_DIR_BASE}" -mindepth 1 -maxdepth 1 -type d -name 'bleachbit_*' \
+                 | sort -r | tail -n +"$((KEEP_DOWNLOADS + 1))")
 }
 
 ##################################################################################
@@ -277,8 +306,9 @@ write_updater() {
 # verification. Managed by the BleachBit setup script; self-contained on purpose
 # (it runs as root from a timer and must not source user-writable files).
 #
-# Usage: bleachbit-update [--force] [--check] [--copy-to DIR --owner USER]
+# Usage: bleachbit-update [--force] [--allow-downgrade] [--check] [--copy-to DIR --owner USER]
 #   --force    reinstall even when the installed version is current
+#   --allow-downgrade  also replace a NEWER installed version (never done otherwise)
 #   --check    only report what would happen
 #   --copy-to  after verification, keep a copy of the RPM in DIR (archive only;
 #              the install always happens from a root-owned directory)
@@ -295,10 +325,11 @@ CACHE_BASE="/var/cache/bleachbit-update"
 CURL=(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
       --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 600)
 
-FORCE=false; CHECK=false; COPY_TO=""; OWNER=""
+FORCE=false; ALLOW_DOWNGRADE=false; CHECK=false; COPY_TO=""; OWNER=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --force) FORCE=true; shift ;;
+        --allow-downgrade) ALLOW_DOWNGRADE=true; shift ;;
         --check) CHECK=true; shift ;;
         --copy-to) COPY_TO="${2:?}"; shift 2 ;;
         --owner) OWNER="${2:?}"; shift 2 ;;
@@ -328,13 +359,15 @@ mapfile -t URLS < <(grep -oE 'https://download\.bleachbit\.org/get/[^"'"'"'[:spa
 # Choose the build for the running Fedora, or the newest build that is not newer
 # than it. (The original script took the FIRST link, which was Fedora 43 even on
 # newer releases.) A noarch build for N-1 normally installs fine on N.
-BEST=""; BEST_FC=0; NEWEST=""; NEWEST_FC=0
+BEST=""; BEST_FC=0; CLOSE=""; CLOSE_FC=0
 for u in "${URLS[@]}"; do
     fc="${u##*.fc}"; fc="${fc%%.*}"
-    if [ "${fc}" -gt "${NEWEST_FC}" ]; then NEWEST="${u}"; NEWEST_FC="${fc}"; fi
     if [ "${fc}" -le "${FEDORA_VER}" ] && [ "${fc}" -gt "${BEST_FC}" ]; then BEST="${u}"; BEST_FC="${fc}"; fi
+    # Remember the CLOSEST newer build (smallest fc above ours) as a last resort:
+    # it needs the fewest "newer than my system" dependencies.
+    if [ "${fc}" -gt "${FEDORA_VER}" ] && { [ "${CLOSE_FC}" -eq 0 ] || [ "${fc}" -lt "${CLOSE_FC}" ]; }; then CLOSE="${u}"; CLOSE_FC="${fc}"; fi
 done
-if [ -z "${BEST}" ]; then BEST="${NEWEST}"; BEST_FC="${NEWEST_FC}"; info "WARNING: no build <= fc${FEDORA_VER}; using fc${BEST_FC}"; fi
+if [ -z "${BEST}" ]; then BEST="${CLOSE}"; BEST_FC="${CLOSE_FC}"; info "WARNING: no build <= fc${FEDORA_VER}; using the closest newer one (fc${BEST_FC})"; fi
 [ "${BEST_FC}" -eq "${FEDORA_VER}" ] || info "No fc${FEDORA_VER} build published yet; using fc${BEST_FC} (noarch)"
 
 RPM_NAME="${BEST##*/}"
@@ -343,12 +376,17 @@ TARGET_EVR="${RPM_NAME#bleachbit-}"; TARGET_EVR="${TARGET_EVR%.noarch.rpm}"
 
 # 2. Compare with what is installed ----------------------------------------------
 INSTALLED_EVR="$(rpm -q --qf '%{VERSION}-%{RELEASE}' bleachbit 2>/dev/null || true)"
+ACTION=install
 if [ -n "${INSTALLED_EVR}" ] && [[ "${INSTALLED_EVR}" =~ ^[0-9A-Za-z._+~-]+$ ]]; then
     # rpm's own version comparison (handles 6.0.10 > 6.0.9); both strings were
     # validated above, so embedding them in the expression is safe.
     CMP="$(rpm --eval "%{lua:print(rpm.vercmp('${INSTALLED_EVR}','${TARGET_EVR}'))}")"
     info "installed: ${INSTALLED_EVR}   available: ${TARGET_EVR}"
-    if [ "${CMP}" -ge 0 ] && ! ${FORCE}; then info "already up to date"; exit 0; fi
+    if [ "${CMP}" -gt 0 ] && ! ${ALLOW_DOWNGRADE}; then
+        info "installed version is NEWER than the published RPM; leaving it (--allow-downgrade overrides)"; exit 0
+    fi
+    if [ "${CMP}" -eq 0 ] && ! ${FORCE}; then info "already up to date"; exit 0; fi
+    if [ "${CMP}" -gt 0 ]; then ACTION=downgrade; elif [ "${CMP}" -eq 0 ]; then ACTION=reinstall; else ACTION=upgrade; fi
 else
     info "BleachBit not installed; available: ${TARGET_EVR}"
 fi
@@ -369,7 +407,11 @@ GOT_FPR="$(gpg --homedir "${GH}" --batch --with-colons --fingerprint | awk -F: '
 [ "${GOT_FPR}" = "${KEY_FPR}" ] || die "key fingerprint mismatch (got '${GOT_FPR}')"
 KEY_STATE="$(gpg --homedir "${GH}" --batch --with-colons --list-keys | awk -F: '$1=="pub"{print $2; exit}')"
 [ "${KEY_STATE}" != "e" ] || info "WARNING: keyserver copy of the key is expired; verification may fail"
-rpmkeys --import "${WORK}/key.asc"
+# Import ONLY the key whose fingerprint was just verified (exported from the
+# throw-away keyring), never the raw downloaded file, which could carry extra keys.
+gpg --homedir "${GH}" --batch --armor --export "${KEY_FPR}" > "${WORK}/key-verified.asc"
+[ -s "${WORK}/key-verified.asc" ] || die "could not export the verified key"
+rpmkeys --import "${WORK}/key-verified.asc"
 
 # 5. Verify the package ---------------------------------------------------------------
 # `dnf install ./file.rpm` does NOT verify local files by default (localpkg_gpgcheck
@@ -383,20 +425,36 @@ else
     info "note: could not read the Signature line; relying on rpmkeys --checksig"
 fi
 
+# Sanity: it must really be the bleachbit package for noarch.
+PKG_NAME="$(rpm -qp --nosignature --qf '%{NAME}' "${WORK}/${RPM_NAME}")"
+PKG_ARCH="$(rpm -qp --nosignature --qf '%{ARCH}' "${WORK}/${RPM_NAME}")"
+{ [ "${PKG_NAME}" = "bleachbit" ] && [ "${PKG_ARCH}" = "noarch" ]; } || die "unexpected package ${PKG_NAME}.${PKG_ARCH}"
+
 # 6. Malware scan (explicit, even if on-access scanning exists) ---------------------------
-if command -v clamscan >/dev/null 2>&1; then
-    rc=0; clamscan --no-summary "${WORK}/${RPM_NAME}" >/dev/null 2>&1 || rc=$?
-    case "${rc}" in
-        0) info "clamscan: clean" ;;
-        1) die "clamscan reports the RPM as infected" ;;
-        *) info "WARNING: clamscan could not scan the file (exit ${rc})" ;;
-    esac
-fi
+# Mandatory: an unscannable download is not installed (fail safe). If ClamAV's
+# database is missing or broken, fix that first (freshclam).
+command -v clamscan >/dev/null 2>&1 || die "clamscan not installed (dnf install clamav); refusing to install an unscanned download"
+rc=0; clamscan --no-summary --infected "${WORK}/${RPM_NAME}" >/dev/null 2>&1 || rc=$?
+case "${rc}" in
+    0) info "clamscan: clean" ;;
+    1) die "clamscan reports the RPM as infected" ;;
+    *) die "clamscan failed (exit ${rc}); refusing to install an unscanned download" ;;
+esac
 
 # 7. Install --------------------------------------------------------------------------------
 # Upgrading a repo-installed (older) bleachbit works the same way: same package name.
-dnf install -y --setopt=localpkg_gpgcheck=1 "${WORK}/${RPM_NAME}"
-info "installed ${RPM_NAME}"
+DNF_OPTS=(-y --setopt=localpkg_gpgcheck=1)
+case "${ACTION}" in
+    reinstall)
+        # `dnf install` of the same version is a silent no-op; a real reinstall
+        # restores damaged files. rpm is the fallback if this dnf cannot reinstall
+        # from a local file.
+        dnf reinstall "${DNF_OPTS[@]}" "${WORK}/${RPM_NAME}" \
+            || rpm -U --replacepkgs --replacefiles "${WORK}/${RPM_NAME}" ;;
+    downgrade) dnf downgrade "${DNF_OPTS[@]}" "${WORK}/${RPM_NAME}" ;;
+    *)         dnf install   "${DNF_OPTS[@]}" "${WORK}/${RPM_NAME}" ;;
+esac
+info "${ACTION} done: ${RPM_NAME}"
 
 # 8. Optional archive copy -------------------------------------------------------------------
 if [ -n "${COPY_TO}" ]; then
@@ -466,7 +524,9 @@ install_bleachbit() {
     # verifies, so a corrupted installation is repaired rather than trusted.
     "${UPDATER_PATH}" --force --copy-to "${BLEACHBIT_CURRENT_DOWNLOADS_DIR}" --owner "${REAL_USER}"
     chown -R "${REAL_USER}:${REAL_GROUP}" "${BLEACHBIT_DOWNLOADS_DIR_BASE}"
-    bleachbit --version
+    # Run as the real user so no root-owned config appears in their home.
+    bleachbit_as_user --version
+    prune_old_downloads
 }
 
 ##################################################################################
@@ -998,6 +1058,12 @@ verify_setup() {
     [ "$(stat -c %U "${HOME_DIR}/.config/bleachbit/bleachbit.ini" 2>/dev/null)" = "${REAL_USER}" ] \
         && check_pass "user config is owned by ${REAL_USER}" || check_fail "user config is not owned by ${REAL_USER}"
 
+    # Nothing in the user's config may be root-owned (a root-run BleachBit with the
+    # user's HOME creates such files and later breaks the GUI).
+    if [ -z "$(find "${HOME_DIR}/.config/bleachbit" ! -user "${REAL_USER}" -print -quit 2>/dev/null)" ]; then
+        check_pass "no root-owned files in ${HOME_DIR}/.config/bleachbit"
+    else check_fail "root-owned files in ${HOME_DIR}/.config/bleachbit (fix: sudo chown -R ${REAL_USER}:${REAL_GROUP} it)"; fi
+
     # Updater + timer --------------------------------------------------------------------
     [ -x "${UPDATER_PATH}" ] && [ "$(stat -c %U "${UPDATER_PATH}")" = "root" ] \
         && check_pass "updater is root-owned and executable" || check_fail "updater missing or not root-owned"
@@ -1043,8 +1109,8 @@ if ${VERIFY_ONLY}; then
 fi
 
 require_fedora
+require_commands
 log_header "BleachBit setup ($(date '+%F %T'); user ${REAL_USER}; log ${BLEACHBIT_LOG_FILE})"
-sudo -v 2>/dev/null || true
 backup_existing
 reset_existing
 write_updater
@@ -1098,6 +1164,20 @@ verify_setup
 #   per-app DNS endpoint, so device identification works through systemd-resolved.
 # * Syncing: nothing is synced between machines. The config differs per machine
 #   (installed apps, paths) and the script regenerates it; run it on each machine.
+# * Ideas taken from other drafts of this script: pruning of old download
+#   directories, picking the CLOSEST newer build when no build <= your Fedora
+#   exists, distinct upgrade/reinstall/downgrade handling (a downgrade only with
+#   --allow-downgrade), importing only the fingerprint-verified key (not the raw
+#   download), package name/arch check, up-front command check, mandatory ClamAV
+#   scan, --debug instead of an always-on set -x, running bleachbit as the real
+#   user after install and checking for root-owned files in ~/.config/bleachbit.
+# * Considered and rejected: the signed SHA-256 checksum file (upstream says to pick
+#   ONE verification method, the embedded RPM signature, and the file's download
+#   location is not confirmed); the AppImage variant (loses dnf dependency handling,
+#   polkit "run as administrator" and SELinux labeling, needs its own update path);
+#   `dnf remove` before installing (leaves you without BleachBit if the install
+#   fails; an RPM upgrade already replaces files cleanly); continuing after a failed
+#   signature check; rpm-ostree support (none of your machines are immutable).
 # * bleachbit.ini comments are lost when BleachBit rewrites the file; the permanent
 #   documentation is bleachbit.ini.README beside it.
 #
@@ -1116,6 +1196,8 @@ verify_setup
 # System cleaners and the recognition prompt (author):       https://www.bleachbit.org/comment/50
 # Firefox XDG paths (147+):                                  https://wiki.archlinux.org/title/XDG_Base_Directory
 # LibreWolf XDG paths:                                       https://librewolf.net/docs/faq/
+# Upstream: pick ONE of embedded / signed checksums / detached signatures:
+#                                                            https://docs.bleachbit.org/doc/install-on-linux.html
 # RPM signature handling:                                    https://www.redhat.com/en/blog/rpm-gpg-verify-packages
 #
 ##################################################################################
@@ -1140,6 +1222,7 @@ verify_setup
 # Timer status and last run:         systemctl list-timers bleachbit-update.timer
 #                                    journalctl -u bleachbit-update.service -e
 # Signature check by hand:           rpmkeys --checksig FILE.rpm ; rpm -qi bleachbit | grep -i signature
+# Updater aborts with "clamscan failed": freshclam (ClamAV database missing/outdated).
 # Key problems ("expired", mismatch): the updater aborts rather than install. Compare the
 #   fingerprint on https://docs.bleachbit.org/doc/install-on-linux/ with BLEACHBIT_KEY_FPR
 #   in this script AND inside the updater heredoc, update both if upstream rotated it.
