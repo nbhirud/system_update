@@ -132,6 +132,11 @@ bleachbit_install_cleaner() {
     # (<id>.<option>), so keep file name and id identical.
     id="$(python3 -c 'import sys,xml.etree.ElementTree as E;print(E.parse(sys.argv[1]).getroot().get("id"))' "$src")"
     dest="${BLEACHBIT_SYSTEM_CLEANERS_DIR}/${id}.xml"
+    # Stock cleaners are owned by the bleachbit RPM and must never be replaced.
+    if [ -e "$dest" ] && rpm -qf "$dest" >/dev/null 2>&1; then
+        echo "bleachbit_install_cleaner: ${dest} belongs to an installed package; choose another cleaner id" >&2
+        return 1
+    fi
     install -d -m 0755 -o root -g root "${BLEACHBIT_SYSTEM_CLEANERS_DIR}"
     install -m 0644 -o root -g root "$src" "$dest"
     # New files under /usr/share get the right SELinux type from policy defaults;

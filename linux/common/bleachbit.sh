@@ -17,7 +17,14 @@
 #
 # Runs as root; if started as a normal user it re-executes itself through sudo.
 #
-# Other option: --debug  trace every command (set -x) when troubleshooting.
+# Other options:
+#   --update  update-only mode for update_all-style callers: refreshes the root
+#             updater if this script carries a newer one, then installs a newer
+#             BleachBit RPM if one is published. Does NOT back up, reset or rewrite
+#             any configuration or cleaner, needs no home directory (works from a
+#             root shell too), and exits 0 when already up to date.
+#   --debug   trace every command (set -x) when troubleshooting.
+# With no option the script does the full fresh setup described above.
 #
 # Sample calls (assuming the caller uses the same variable names):
 #   (a) every option:
@@ -38,6 +45,7 @@ set -Eeuo pipefail
 ##################################################################################
 ORIGINAL_ARGS=("$@")
 VERIFY_ONLY=false
+UPDATE_ONLY=false
 DEBUG=false
 
 usage() {
@@ -51,6 +59,7 @@ while [ $# -gt 0 ]; do
         --filename-timestamp)   FILENAME_TIMESTAMP="${2:?--filename-timestamp needs a value}"; shift 2 ;;
         --filename-timestamp=*) FILENAME_TIMESTAMP="${1#*=}"; shift ;;
         --verify-setup)         VERIFY_ONLY=true; shift ;;
+        --update)               UPDATE_ONLY=true; shift ;;
         --debug)                DEBUG=true; shift ;;
         -h|--help)              usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -88,9 +97,11 @@ BLEACHBIT_CURRENT_LOG_DIR="${BLEACHBIT_LOG_DIR_BASE}/bleachbit_${FILENAME_TIMEST
 # (and the log file) are only ever set up once, in the privileged process.
 if [ "$(id -u)" -ne 0 ]; then
     export REAL_USER FILENAME_TIMESTAMP
-    exec sudo --preserve-env=REAL_USER,FILENAME_TIMESTAMP -- "$(readlink -f "$0")" "${ORIGINAL_ARGS[@]}"
+    # Re-run through `bash`, not by executing the file: callers often run
+    # `bash path/to/bleachbit.sh`, and the file need not have the executable bit.
+    exec sudo --preserve-env=REAL_USER,FILENAME_TIMESTAMP -- bash "$(readlink -f "$0")" "${ORIGINAL_ARGS[@]}"
 fi
-if [ "${REAL_USER}" = "root" ] || [ -z "${HOME_DIR}" ]; then
+if ! ${UPDATE_ONLY} && { [ "${REAL_USER}" = "root" ] || [ -z "${HOME_DIR}" ]; }; then
     echo "Run this as your normal user (it uses sudo itself); REAL_USER resolved to '${REAL_USER}'." >&2
     exit 1
 fi
@@ -101,18 +112,32 @@ ROOT_HOME="$(getent passwd root | cut -d: -f6)"
 export HOME="${ROOT_HOME}"
 
 # Helpers (source). helper_logging provides log_header/info/success/warn/error/die.
-# shellcheck source=/dev/null
-source "${HELPER_DIR}/helper_logging.sh"
-source "${HELPER_DIR}/helper_dnf.sh"
-source "${HELPER_DIR}/helper_backup.sh"
-source "${HELPER_DIR}/helper_bleachbit.sh"
+if [ -r "${HELPER_DIR}/helper_logging.sh" ]; then
+    # shellcheck source=/dev/null
+    source "${HELPER_DIR}/helper_logging.sh"
+    source "${HELPER_DIR}/helper_dnf.sh"
+    source "${HELPER_DIR}/helper_backup.sh"
+    source "${HELPER_DIR}/helper_bleachbit.sh"
+else
+    # Only --update may run without the helper library (for example from a root
+    # shell where the repository path cannot be derived).
+    ${UPDATE_ONLY} || { echo "Helpers not found in ${HELPER_DIR}" >&2; exit 1; }
+    log_header()  { printf '\n== %s ==\n' "$*"; }
+    log_info()    { printf '[INFO] %s\n' "$*"; }
+    log_success() { printf '[ OK ] %s\n' "$*"; }
+    log_warn()    { printf '[WARN] %s\n' "$*" >&2; }
+    log_error()   { printf '[FAIL] %s\n' "$*" >&2; }
+    log_die()     { log_error "$*"; exit 1; }
+fi
 
 # Logging: terminal keeps its colors, the log file gets the same text without
 # color codes. Done after sourcing helper_logging so it has already chosen colors.
 if ${DEBUG}; then set -x; fi
-mkdir -p "${BLEACHBIT_CURRENT_LOG_DIR}"
 BLEACHBIT_LOG_FILE="${BLEACHBIT_CURRENT_LOG_DIR}/bleachbit_setup.log"
-exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "${BLEACHBIT_LOG_FILE}")) 2>&1
+if ! { ${UPDATE_ONLY} && [ "${REAL_USER}" = "root" ]; }; then
+    mkdir -p "${BLEACHBIT_CURRENT_LOG_DIR}"
+    exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "${BLEACHBIT_LOG_FILE}")) 2>&1
+fi
 trap 'log_error "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 
 ##################################################################################
@@ -133,6 +158,7 @@ BLEACHBIT_KEY_FPR="A9E582E4054A159315EDC943D6D447B02B4D4C9D"
 BLEACHBIT_KEY_ID_SHORT="d6d447b02b4d4c9d"
 
 CLEANER_PREFIX="local_"                   # custom cleaner IDs start with this
+CLEANER_LABEL_PREFIX="nb_"                # prefix of the heading each custom cleaner shows in the UI
 CLEANER_STAGE_DIR="$(mktemp -d /tmp/bleachbit_cleaners.XXXXXX)"
 trap 'rm -rf "${CLEANER_STAGE_DIR}"' EXIT
 
@@ -463,6 +489,19 @@ if [ -n "${COPY_TO}" ]; then
     [ -z "${OWNER}" ] || chown -R "${OWNER}:$(id -gn "${OWNER}")" "${COPY_TO}"
 fi
 UPDATER_EOF
+    bash -n "${tmp}" || log_die "Updater has a syntax error"
+    if [ "${1:-}" = "if-changed" ]; then
+        # Update-only mode: touch the installed updater only when it really differs,
+        # and keep the previous copy in the backup directory first.
+        if [ -x "${UPDATER_PATH}" ] && cmp -s "${tmp}" "${UPDATER_PATH}"; then
+            log_info "Updater already current"; return 0
+        fi
+        if [ -e "${UPDATER_PATH}" ] && [ "${REAL_USER}" != "root" ] && declare -F backup_path_parents >/dev/null; then
+            mkdir -p "${BLEACHBIT_CURRENT_BACKUP_DIR}"
+            backup_path_parents "${UPDATER_PATH}" "${BLEACHBIT_CURRENT_BACKUP_DIR}"
+            chown -R "${REAL_USER}:${REAL_GROUP}" "${BLEACHBIT_BACKUP_DIR_BASE}"
+        fi
+    fi
     install -d -m 0755 -o root -g root "$(dirname "${UPDATER_PATH}")"
     install -m 0755 -o root -g root "${tmp}" "${UPDATER_PATH}"
     bash -n "${UPDATER_PATH}" || log_die "Updater has a syntax error"
@@ -527,6 +566,15 @@ install_bleachbit() {
     # Run as the real user so no root-owned config appears in their home.
     bleachbit_as_user --version
     prune_old_downloads
+}
+
+# Update-only mode (--update). Nothing but the BleachBit package (and, if this
+# script carries a newer one, the updater itself) is changed.
+run_update_mode() {
+    log_header "BleachBit update (update-only mode)"
+    write_updater if-changed
+    "${UPDATER_PATH}"
+    log_success "BleachBit is now: $(rpm -q --qf '%{VERSION}-%{RELEASE}' bleachbit 2>/dev/null || echo 'not installed')"
 }
 
 ##################################################################################
@@ -918,6 +966,10 @@ install_cleaners() {
     stage_cleaners
     local f
     for f in "${CLEANER_STAGE_DIR}/${CLEANER_PREFIX}"*.xml; do
+        # Prefix the heading shown in the UI so these are never mistaken for stock
+        # cleaners. Only the cleaner-level <label> (2-space indent) is changed;
+        # option labels (4-space indent) keep their names.
+        sed -i "s|^  <label>|  <label>${CLEANER_LABEL_PREFIX}|" "$f"
         bleachbit_install_cleaner "$f"
         log_info "installed $(basename "$f")"
     done
@@ -1030,9 +1082,13 @@ verify_setup() {
     if rpm -qa 'gpg-pubkey*' --qf '%{SUMMARY}\n' 2>/dev/null | grep -qi 'ziem'; then check_pass "maintainer key present in the RPM keyring"
     else check_warn "maintainer key not found in the RPM keyring"; fi
 
-    # rpm -V: any file changed since install? (config files are excluded by -c logic)
+    # rpm -V: any file changed since install?
     if rpm -V bleachbit >/dev/null 2>&1; then check_pass "rpm -V bleachbit: files intact"
     else check_warn "rpm -V bleachbit reports differences (compiled .pyc caches are normal)"; fi
+    # Stock cleaners belong to the RPM; none of them may differ from the package.
+    if rpm -V bleachbit 2>/dev/null | grep -q "${BLEACHBIT_SYSTEM_CLEANERS_DIR}/"; then
+        check_fail "a stock cleaner under ${BLEACHBIT_SYSTEM_CLEANERS_DIR} was modified (rpm -V bleachbit | grep cleaners)"
+    else check_pass "stock cleaners untouched (package-owned files match the RPM)"; fi
 
     bleachbit --version >/dev/null 2>&1 && check_pass "bleachbit runs: $(bleachbit --version 2>/dev/null | head -n1)" \
         || check_fail "bleachbit --version failed"
@@ -1043,7 +1099,9 @@ verify_setup() {
     for f in "${BLEACHBIT_SYSTEM_CLEANERS_DIR}/${CLEANER_PREFIX}"*.xml; do
         [ -e "$f" ] || { check_fail "no local_* cleaners installed"; break; }
         id="$(basename "$f" .xml)"
-        if ! bleachbit_xml_validate "$f"; then check_fail "${id}: invalid CleanerML"
+        if ! grep -q "^  <label>${CLEANER_LABEL_PREFIX}" "$f"; then check_fail "${id}: UI heading does not start with '${CLEANER_LABEL_PREFIX}'"
+        elif rpm -qf "$f" >/dev/null 2>&1; then check_fail "${id}: file belongs to an RPM (stock cleaner overwritten?)"
+        elif ! bleachbit_xml_validate "$f"; then check_fail "${id}: invalid CleanerML"
         elif printf '%s\n' "${BLEACHBIT_OPTION_CACHE}" | grep -q "^${id}\."; then check_pass "${id}: loaded by BleachBit"
         else check_fail "${id}: valid XML but BleachBit did not load it (run: bleachbit --debug --list-cleaners)"; fi
     done
@@ -1103,6 +1161,11 @@ verify_setup() {
 ##################################################################################
 # Run
 ##################################################################################
+if ${UPDATE_ONLY}; then
+    run_update_mode
+    exit 0
+fi
+
 if ${VERIFY_ONLY}; then
     verify_setup
     exit $?
@@ -1178,6 +1241,16 @@ verify_setup
 #   `dnf remove` before installing (leaves you without BleachBit if the install
 #   fails; an RPM upgrade already replaces files cleanly); continuing after a failed
 #   signature check; rpm-ostree support (none of your machines are immutable).
+# * Stock cleaners are never modified: only files named local_*.xml are written or
+#   removed, the installer refuses to overwrite any file an RPM owns, and verification
+#   fails if `rpm -V bleachbit` reports a changed file under the cleaner directory.
+#   The preset in bleachbit.ini only PRE-TICKS some stock options (a user setting, not
+#   a change to the cleaners); delete those entries from PRESET_USER to opt out.
+#   Custom cleaners show up in the UI as "nb_<name>" (CLEANER_LABEL_PREFIX).
+# * update_all-style callers: use `bash bleachbit.sh --update`. The full setup backs up
+#   and RESETS bleachbit.ini (including GUI preference changes) on every run, which is
+#   right for a fresh setup but not for a routine update. Sudo re-execution goes
+#   through `bash`, so the script works without the executable bit.
 # * bleachbit.ini comments are lost when BleachBit rewrites the file; the permanent
 #   documentation is bleachbit.ini.README beside it.
 #
@@ -1203,6 +1276,7 @@ verify_setup
 ##################################################################################
 # Troubleshooting/Debugging/Testing/Commands
 ##################################################################################
+# Routine update (for update_all):   bash bleachbit.sh --update
 # Run only the checks:               ./bleachbit.sh --verify-setup
 # Setup log / backups:               ${SCRIPT_DATA}/logs/bleachbit/  and  .../backups/bleachbit/
 # List everything BleachBit offers:  bleachbit --list-cleaners
