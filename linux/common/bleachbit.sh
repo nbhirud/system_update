@@ -200,11 +200,13 @@ KEEP_USER=(
     "folder|${HOME_DIR}/.cache/whisper"
 )
 KEEP_ROOT=(
-    "folder|/var/log/audit"                        # auditd trail
-    "folder|/var/log/fail2ban"
-    "folder|/var/log/clamav"
-    "file|/var/log/lynis.log"
-    "file|/var/log/lynis-report.dat"
+    # The whole of /var/log. BleachBit matches keep-list folders only on path
+    # boundaries and files only by exact name, so "/var/log/fail2ban" can never
+    # protect "/var/log/fail2ban.log-20261101" or "/var/log/clamav-freshclam.log.1",
+    # and rotated names change every cycle. Protecting the whole directory is the only
+    # reliable way to keep the auditd/fail2ban/ClamAV/Lynis trail safe from the stock
+    # "System -> Rotated logs" option. Effect: that one option does nothing for root.
+    "folder|/var/log"
 )
 
 ##################################################################################
@@ -278,7 +280,7 @@ backup_existing() {
     # Personal cleaners (~/.config/bleachbit/cleaners) are the user's own work and
     # are backed up above but never deleted; they may duplicate ours.
     if compgen -G "${HOME_DIR}/.config/bleachbit/cleaners/*.xml" >/dev/null; then
-        log_warn "Personal cleaners exist in ~/.config/bleachbit/cleaners; check them for duplicates of the local_* cleaners."
+        log_info "Personal cleaners found (left untouched): $(cd "${HOME_DIR}/.config/bleachbit/cleaners" && ls -- *.xml | tr '\n' ' ')"
     fi
     chown -R "${REAL_USER}:${REAL_GROUP}" "${BLEACHBIT_BACKUP_DIR_BASE}"
 }
@@ -1057,7 +1059,9 @@ units_iec            = True    show KiB/MiB instead of kB/MB.
 [tree]       Pre-ticked cleaner options (same as ticking them in the GUI; used by
              `bleachbit --preset --clean`). Only caches, logs and vacuuming.
 [whitelist/paths]  The "keep list": paths BleachBit never touches. Entries come in
-             pairs N_type (file or folder) and N_path.
+             pairs N_type (file or folder) and N_path. A folder protects everything
+             below it (matched on path boundaries); a file matches one exact name.
+             Root's list protects all of /var/log (audit trail, fail2ban, ClamAV).
 
 Deliberately NOT set: first_start and [preserve_languages]. BleachBit fills them in
 from your locale on first start; a wrong value there would let the Localizations
@@ -1081,10 +1085,13 @@ verify_setup() {
     if rpm_is_installed bleachbit; then check_pass "bleachbit RPM installed ($(rpm -q --qf '%{VERSION}-%{RELEASE}' bleachbit))"
     else check_fail "bleachbit RPM not installed"; fi
 
-    local sig
-    sig="$(rpm -qi bleachbit 2>/dev/null | grep -i '^Signature' || true)"
-    if grep -qi "${BLEACHBIT_KEY_ID_SHORT}" <<<"${sig}"; then check_pass "package signed by the expected key (${BLEACHBIT_KEY_ID_SHORT})"
-    else check_warn "could not confirm signing key from 'rpm -qi' (${sig:-no Signature line}); the updater verified it at install time"; fi
+    # Re-verify the archived RPM against the RPM keyring (independent of install time).
+    local arch_rpm
+    arch_rpm="$(find "${BLEACHBIT_DOWNLOADS_DIR_BASE}" -name 'bleachbit-*.rpm' 2>/dev/null | sort | tail -n 1)"
+    if [ -n "${arch_rpm}" ]; then
+        if rpmkeys --checksig "${arch_rpm}" 2>&1 | grep -q 'digests signatures OK'; then check_pass "archived RPM passes rpmkeys --checksig ($(basename "${arch_rpm}"))"
+        else check_fail "archived RPM fails rpmkeys --checksig: ${arch_rpm}"; fi
+    else check_warn "no archived RPM found under ${BLEACHBIT_DOWNLOADS_DIR_BASE} to re-verify"; fi
 
     if rpm -qa 'gpg-pubkey*' --qf '%{SUMMARY}\n' 2>/dev/null | grep -qi 'ziem'; then check_pass "maintainer key present in the RPM keyring"
     else check_warn "maintainer key not found in the RPM keyring"; fi
@@ -1097,7 +1104,7 @@ verify_setup() {
         check_fail "a stock cleaner under ${BLEACHBIT_SYSTEM_CLEANERS_DIR} was modified (rpm -V bleachbit | grep cleaners)"
     else check_pass "stock cleaners untouched (package-owned files match the RPM)"; fi
 
-    bleachbit --version >/dev/null 2>&1 && check_pass "bleachbit runs: $(bleachbit --version 2>/dev/null | head -n1)" \
+    bleachbit --version >/dev/null 2>&1 && check_pass "bleachbit runs: $(bleachbit --version 2>/dev/null | grep -m1 -i version)" \
         || check_fail "bleachbit --version failed"
 
     # Cleaners ---------------------------------------------------------------------
@@ -1139,14 +1146,16 @@ verify_setup() {
     "${UPDATER_PATH}" --check >/dev/null 2>&1 && check_pass "updater --check works (network + page parsing OK)" \
         || check_warn "updater --check failed (offline, or bleachbit.org layout changed)"
 
-    # Keep list actually protects audit logs ------------------------------------------------
-    if [ -d /var/log/audit ]; then
-        # BleachBit prints protected files as "Skip ..." and files it would remove as
-        # "Delete ..."; only the latter is a problem.
-        if bleachbit --preview system.rotated_logs 2>/dev/null | grep -E '^(Delete|Truncate) ' | grep -qE '/var/log/(audit|fail2ban|clamav)'; then
-            check_fail "keep list is NOT protecting /var/log/{audit,fail2ban,clamav} (section name may have changed in this BleachBit version)"
-        else check_pass "keep list protects audit/fail2ban/clamav logs from system log cleaners"; fi
-    else check_warn "no /var/log/audit; keep-list protection not testable"; fi
+    # Keep list: System -> Rotated logs (the only stock option that touches /var/log)
+    # must not be able to delete anything there. BleachBit prints protected files as
+    # "Skip ..." and files it would remove as "Delete ..."; only the latter counts.
+    local offenders
+    offenders="$(bleachbit --preview system.rotated_logs 2>/dev/null | grep -E '^(Delete|Truncate) ' | grep -F ' /var/log/' | head -n 5 || true)"
+    if [ -z "${offenders}" ]; then check_pass "keep list protects /var/log (audit, fail2ban, ClamAV, Lynis) from System -> Rotated logs"
+    else
+        check_fail "System -> Rotated logs would still delete files under /var/log (keep list not effective):"
+        printf '    %s\n' "${offenders}"
+    fi
 
     # SSD hygiene (informational) ------------------------------------------------------------
     if [ -f "${GETTER_DIR}/get_ssd_present.sh" ] && [ "$(sh "${GETTER_DIR}/get_ssd_present.sh" 2>/dev/null)" = "true" ]; then
@@ -1220,6 +1229,11 @@ verify_setup
 #   6.0.6 source): LibreWolf (legacy, XDG and Flatpak paths), Brave, Helium, Thunderbird (incl. Flatpak), VSCodium and other
 #   VS Code forks (since 6.0.2), Docker Desktop (the Electron app; "docker prune" is covered by local_docker), DNS cache (system.dns_cache), bash/zsh/fish/vim, VLC,
 #   KDE, LibreOffice, Transmission, Discord/Slack/Zoom, Claude Code.
+# * Keep list for root = all of /var/log. BleachBit matches folders on path boundaries
+#   and files by exact name, so rotated names such as fail2ban.log-20261101 or
+#   clamav-freshclam.log.2 cannot be protected by name (an earlier version tried and
+#   the verification step caught it). Consequence: System -> Rotated logs never deletes
+#   anything for root. Remove the entry from KEEP_ROOT if you want that option back.
 # * Dangerous stock options this config keeps OFF and protects against:
 #   System -> Cache targets ~/.cache broadly (would remove uv, JetBrains indexes and
 #   any ML model cache); System -> Rotated logs recurses ALL of /var/log, including rotated audit and
