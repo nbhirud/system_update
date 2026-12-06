@@ -344,7 +344,13 @@ umask 077
 PAGE_URL="https://www.bleachbit.org/download/linux"
 KEY_FPR="A9E582E4054A159315EDC943D6D447B02B4D4C9D"
 KEY_ID_SHORT="d6d447b02b4d4c9d"
-KEY_URL="https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${KEY_FPR}"
+# Several sources, tried in order; the first copy that is the pinned key AND still
+# valid wins. The owner keeps the GitHub copy current; keyserver copies can be stale.
+KEY_URLS=(
+    "https://github.com/az0.gpg"
+    "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${KEY_FPR}"
+    "https://keys.openpgp.org/vks/v1/by-fingerprint/${KEY_FPR}"
+)
 # Only this exact shape of URL is ever downloaded (page content is untrusted).
 URL_RE='^https://download\.bleachbit\.org/get/bleachbit-[0-9][0-9A-Za-z._+~-]*\.fc[0-9]+\.noarch\.rpm$'
 CACHE_BASE="/var/cache/bleachbit-update"
@@ -398,10 +404,14 @@ if [ -z "${BEST}" ]; then BEST="${CLOSE}"; BEST_FC="${CLOSE_FC}"; info "WARNING:
 
 RPM_NAME="${BEST##*/}"
 TARGET_EVR="${RPM_NAME#bleachbit-}"; TARGET_EVR="${TARGET_EVR%.noarch.rpm}"
+# The ".fc44" tag is part of the FILE name only; the package's own release field
+# is e.g. "1.1". Strip it so installed and available versions compare like for like.
+TARGET_EVR="${TARGET_EVR%.fc[0-9]*}"
 [[ "${TARGET_EVR}" =~ ^[0-9A-Za-z._+~-]+$ ]] || die "unexpected version string '${TARGET_EVR}'"
 
 # 2. Compare with what is installed ----------------------------------------------
 INSTALLED_EVR="$(rpm -q --qf '%{VERSION}-%{RELEASE}' bleachbit 2>/dev/null || true)"
+INSTALLED_EVR="${INSTALLED_EVR%.fc[0-9]*}"
 ACTION=install
 if [ -n "${INSTALLED_EVR}" ] && [[ "${INSTALLED_EVR}" =~ ^[0-9A-Za-z._+~-]+$ ]]; then
     # rpm's own version comparison (handles 6.0.10 > 6.0.9); both strings were
@@ -424,19 +434,36 @@ ${CHECK} && { info "update available (--check: not installing)"; exit 0; }
 [ -s "${WORK}/${RPM_NAME}" ] || die "downloaded RPM is empty"
 head -c 4 "${WORK}/${RPM_NAME}" | grep -q $'\xed\xab\xee\xdb' || die "download is not an RPM (bad magic)"
 
-# 4. Fetch the signing key and PIN its fingerprint ---------------------------------
-"${CURL[@]}" "${KEY_URL}" -o "${WORK}/key.asc"
-GH="${WORK}/gnupg"; install -d -m 0700 "${GH}"
+# 4. Fetch the signing key, PIN its fingerprint, require it to be LIVE ---------------
+# The owner extends the key's expiry date from time to time. Keyserver copies can be
+# stale (in Sept 2026 the Ubuntu keyserver copy was expired while GitHub's was not),
+# so every source is tried and the first copy that is the pinned key and neither
+# expired nor revoked is used. A renewed expiry cannot be forged: it is a signature
+# made by the key itself, and the fingerprint is pinned.
 command -v gpg >/dev/null 2>&1 || die "gpg not installed (dnf install gnupg2)"
-gpg --homedir "${GH}" --batch --quiet --import "${WORK}/key.asc" 2>/dev/null || die "key import failed"
-GOT_FPR="$(gpg --homedir "${GH}" --batch --with-colons --fingerprint | awk -F: '$1=="fpr"{print $10; exit}')"
-[ "${GOT_FPR}" = "${KEY_FPR}" ] || die "key fingerprint mismatch (got '${GOT_FPR}')"
-KEY_STATE="$(gpg --homedir "${GH}" --batch --with-colons --list-keys | awk -F: '$1=="pub"{print $2; exit}')"
-[ "${KEY_STATE}" != "e" ] || info "WARNING: keyserver copy of the key is expired; verification may fail"
-# Import ONLY the key whose fingerprint was just verified (exported from the
-# throw-away keyring), never the raw downloaded file, which could carry extra keys.
-gpg --homedir "${GH}" --batch --armor --export "${KEY_FPR}" > "${WORK}/key-verified.asc"
-[ -s "${WORK}/key-verified.asc" ] || die "could not export the verified key"
+KEY_OK=false; n=0
+for url in "${KEY_URLS[@]}"; do
+    n=$((n + 1)); GH="${WORK}/gnupg.${n}"; install -d -m 0700 "${GH}"
+    "${CURL[@]}" "${url}" -o "${WORK}/key.${n}.asc" 2>/dev/null || { info "key source unreachable: ${url}"; continue; }
+    # A source may hold several keys (GitHub does); only the pinned one is used.
+    gpg --homedir "${GH}" --batch --quiet --import "${WORK}/key.${n}.asc" >/dev/null 2>&1 || true
+    PUB="$(gpg --homedir "${GH}" --batch --with-colons --list-keys "${KEY_FPR}" 2>/dev/null \
+            | awk -F: '$1=="pub"{print $2 ":" $7; exit}')" || true
+    [ -n "${PUB}" ] || { info "pinned key not present at ${url}"; continue; }
+    STATE="${PUB%%:*}"; EXPIRES="${PUB#*:}"
+    case "${STATE}" in e|r|i) info "key at ${url} is unusable (state '${STATE}': expired/revoked)"; continue ;; esac
+    if [ -n "${EXPIRES}" ] && [ "${EXPIRES}" -le "$(date +%s)" ]; then info "key at ${url} is expired"; continue; fi
+    # Export ONLY the verified key (never the raw download, which may carry extra keys).
+    gpg --homedir "${GH}" --batch --armor --export "${KEY_FPR}" > "${WORK}/key-verified.asc" 2>/dev/null || true
+    [ -s "${WORK}/key-verified.asc" ] || continue
+    info "using signing key from ${url} (expires $([ -n "${EXPIRES}" ] && date -d "@${EXPIRES}" +%F || echo never))"
+    KEY_OK=true; break
+done
+${KEY_OK} || die "no valid copy of the pinned signing key ${KEY_FPR} found (all sources expired, revoked or unreachable). Check https://docs.bleachbit.org/doc/install-on-linux/ for a key announcement."
+# Replace any older copy of this key (for example an expired one imported earlier)
+# so rpm sees the renewed expiry date.
+rpmkeys --delete "${KEY_FPR}" >/dev/null 2>&1 || true
+for pk in $(rpm -qa 'gpg-pubkey-2b4d4c9d*' 'gpg-pubkey-d6d447b02b4d4c9d*' 2>/dev/null); do rpm -e "${pk}" >/dev/null 2>&1 || true; done
 rpmkeys --import "${WORK}/key-verified.asc"
 
 # 5. Verify the package ---------------------------------------------------------------
@@ -1251,6 +1278,15 @@ verify_setup
 #   and RESETS bleachbit.ini (including GUI preference changes) on every run, which is
 #   right for a fresh setup but not for a routine update. Sudo re-execution goes
 #   through `bash`, so the script works without the executable bit.
+# * Signing key expiry: the maintainer's key (same fingerprint since 2019) expired on
+#   2026-09-10 and was renewed to about 2028-09 (GitHub's copy shows it; the Ubuntu
+#   keyserver copy stayed expired). The updater therefore tries GitHub, then the
+#   Ubuntu keyserver, then keys.openpgp.org, pins the fingerprint, rejects expired or
+#   revoked copies, and replaces an older copy in the RPM keyring. Expect the same
+#   situation again around Sept 2028; nothing needs editing unless the fingerprint
+#   itself changes. Version comparison ignores the ".fcNN" tag that appears only in the
+#   RPM file name (the package's own release is e.g. "1.1"); comparing the file-name
+#   form made every installed copy look outdated.
 # * bleachbit.ini comments are lost when BleachBit rewrites the file; the permanent
 #   documentation is bleachbit.ini.README beside it.
 #
@@ -1269,6 +1305,8 @@ verify_setup
 # System cleaners and the recognition prompt (author):       https://www.bleachbit.org/comment/50
 # Firefox XDG paths (147+):                                  https://wiki.archlinux.org/title/XDG_Base_Directory
 # LibreWolf XDG paths:                                       https://librewolf.net/docs/faq/
+# Renewed key (GitHub copy of the maintainer's key):         https://github.com/az0.gpg
+# Past key-availability issue (expired keyserver copies):    https://github.com/bleachbit/bleachbit/issues/1243
 # Upstream: pick ONE of embedded / signed checksums / detached signatures:
 #                                                            https://docs.bleachbit.org/doc/install-on-linux.html
 # RPM signature handling:                                    https://www.redhat.com/en/blog/rpm-gpg-verify-packages
@@ -1296,6 +1334,10 @@ verify_setup
 # Timer status and last run:         systemctl list-timers bleachbit-update.timer
 #                                    journalctl -u bleachbit-update.service -e
 # Signature check by hand:           rpmkeys --checksig FILE.rpm ; rpm -qi bleachbit | grep -i signature
+# "no valid copy of the pinned signing key": see which sources answered with
+#   sudo /usr/local/libexec/bleachbit-update --check ; inspect a copy by hand:
+#   curl -fsS https://github.com/az0.gpg | gpg --show-keys --with-colons | grep -E '^(pub|fpr)'
+#   (expiry is the 7th field of the pub line, in epoch seconds: date -d @NUMBER)
 # Updater aborts with "clamscan failed": freshclam (ClamAV database missing/outdated).
 # Key problems ("expired", mismatch): the updater aborts rather than install. Compare the
 #   fingerprint on https://docs.bleachbit.org/doc/install-on-linux/ with BLEACHBIT_KEY_FPR
