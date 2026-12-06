@@ -173,7 +173,6 @@ PRESET_USER=(
     thunderbird.cache thunderbird.vacuum
     vscode.cache vscode.logs
     kde.cache thumbnails.cache
-    "${CLEANER_PREFIX}librewolf_xdg.cache"
     "${CLEANER_PREFIX}neovim.logs" "${CLEANER_PREFIX}neovim.cache"
     "${CLEANER_PREFIX}pycharm.logs" "${CLEANER_PREFIX}pycharm.tmp" "${CLEANER_PREFIX}pycharm.crash"
     "${CLEANER_PREFIX}obsidian.cache"
@@ -185,7 +184,7 @@ PRESET_USER=(
 )
 PRESET_ROOT=(
     "${CLEANER_PREFIX}coredump.dumps"
-    dns.cache
+    system.dns_cache
 )
 
 # Keep list ("whitelist"): paths BleachBit must never touch, even if a cleaner or
@@ -471,11 +470,21 @@ rpmkeys --import "${WORK}/key-verified.asc"
 # is off), so this explicit check is the real gate.
 CHK="$(rpmkeys --checksig "${WORK}/${RPM_NAME}" 2>&1 || true)"
 grep -q 'digests signatures OK' <<<"${CHK}" || die "RPM signature verification failed: ${CHK}"
-SIGLINE="$(rpm -qpi --nosignature "${WORK}/${RPM_NAME}" 2>/dev/null | grep -i '^Signature' || true)"
-if [ -n "${SIGLINE}" ]; then
-    grep -qi "${KEY_ID_SHORT}" <<<"${SIGLINE}" || die "signed by an unexpected key: ${SIGLINE}"
+# Best-effort: name the signing key. The format of `rpm -qpi` differs between rpm
+# versions (rpm 6 prints a bare "Signature :" label), so this only rejects a package
+# that clearly names a DIFFERENT key. When no key can be read it relies on the
+# `rpmkeys --checksig` above, which already requires a key in the RPM keyring.
+SIGINFO="$(rpm -qpi --nosignature "${WORK}/${RPM_NAME}" 2>/dev/null | grep -iA3 '^Signature' || true)"
+SIGIDS="$(grep -oiE '[0-9a-f]{40}|key id +[0-9a-f]{8,16}' <<<"${SIGINFO}" | grep -oiE '[0-9a-f]{8,40}$' | tr 'A-F' 'a-f' | sort -u || true)"
+if [ -z "${SIGIDS}" ]; then
+    info "note: this rpm does not print the signing key in package metadata; relying on rpmkeys --checksig"
 else
-    info "note: could not read the Signature line; relying on rpmkeys --checksig"
+    OURS=false
+    for sid in ${SIGIDS}; do
+        # A 8/16-digit key id and the 40-digit fingerprint are all SUFFIXES of the fingerprint.
+        case "${KEY_FPR,,}" in *"${sid}") OURS=true ;; esac
+    done
+    ${OURS} || die "signed by an unexpected key: ${SIGIDS//$'\n'/ }"
 fi
 
 # Sanity: it must really be the bleachbit package for noarch.
@@ -663,32 +672,6 @@ stage_cleaners() {
         "superproductivity super-productivity superProductivity" \
         "~/.config/superProductivity" "~/.var/app/com.super_productivity.SuperProductivity/config/superProductivity"
 
-    # --- LibreWolf in the new XDG location ---------------------------------------
-    # LibreWolf uses ~/.config/librewolf/librewolf on new installs; the legacy
-    # ~/.librewolf wins when present (stock cleaner covers that one). Cache only.
-    cat > "${CLEANER_STAGE_DIR}/${P}librewolf_xdg.xml" <<'XML'
-<?xml version="1.0" encoding="UTF-8"?>
-<cleaner id="local_librewolf_xdg" os="linux">
-  <label>LibreWolf (XDG paths)</label>
-  <description>Web browser installed with the newer XDG directory layout</description>
-  <running type="exe" os="unix">librewolf</running>
-  <running type="exe" os="unix">librewolf-bin</running>
-  <var name="cache">
-    <value search="glob" os="linux">~/.cache/librewolf/*</value>
-    <value search="glob" os="linux">~/.var/app/io.gitlab.librewolf-community/cache/librewolf/*</value>
-  </var>
-  <option id="cache">
-    <label>Cache</label>
-    <description>Delete the cache</description>
-    <action command="delete" search="walk.all" path="$$cache$$/cache2/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/startupCache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/shader-cache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/OfflineCache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/thumbnails/"/>
-  </option>
-</cleaner>
-XML
-
     # --- Flatpak -------------------------------------------------------------------
     cat > "${CLEANER_STAGE_DIR}/${P}flatpak.xml" <<'XML'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -820,7 +803,6 @@ XML
     <label>Logs</label>
     <description>Delete the logs</description>
     <action command="delete" search="file" path="~/.local/state/nvim/log"/>
-    <action command="delete" search="file" path="~/.local/state/nvim/lsp.log"/>
     <action command="delete" search="glob" path="~/.local/state/nvim/*.log"/>
   </option>
   <option id="cache">
@@ -944,8 +926,6 @@ XML
     <description>Delete the logs</description>
     <action command="delete" search="glob" path="~/.local/state/syncthing/*.log"/>
     <action command="delete" search="glob" path="~/.config/syncthing/*.log"/>
-    <action command="delete" search="glob" path="~/.local/state/syncthing/panic-*.log"/>
-    <action command="delete" search="glob" path="~/.config/syncthing/panic-*.log"/>
   </option>
 </cleaner>
 XML
@@ -1161,7 +1141,9 @@ verify_setup() {
 
     # Keep list actually protects audit logs ------------------------------------------------
     if [ -d /var/log/audit ]; then
-        if bleachbit --preview system.logs system.rotated_logs 2>/dev/null | grep -qE '/var/log/(audit|fail2ban|clamav)'; then
+        # BleachBit prints protected files as "Skip ..." and files it would remove as
+        # "Delete ..."; only the latter is a problem.
+        if bleachbit --preview system.rotated_logs 2>/dev/null | grep -E '^(Delete|Truncate) ' | grep -qE '/var/log/(audit|fail2ban|clamav)'; then
             check_fail "keep list is NOT protecting /var/log/{audit,fail2ban,clamav} (section name may have changed in this BleachBit version)"
         else check_pass "keep list protects audit/fail2ban/clamav logs from system log cleaners"; fi
     else check_warn "no /var/log/audit; keep-list protection not testable"; fi
@@ -1234,13 +1216,14 @@ verify_setup
 #   /root as "~" and would not see per-user cleaners, and (2) the upstream author
 #   states the "unrecognized cleaner" security prompt is not shown for system-dir
 #   cleaners. Files not owned by the RPM survive BleachBit upgrades.
-# * Stock cleaners that already cover your tools (not duplicated): LibreWolf (legacy
-#   ~/.librewolf), Brave, Helium, Thunderbird (incl. Flatpak), VSCodium and other
-#   VS Code forks (since 6.0.2), Docker files, DNS cache, bash/zsh/fish/vim, VLC,
+# * Stock cleaners that already cover your tools (not duplicated; checked against the
+#   6.0.6 source): LibreWolf (legacy, XDG and Flatpak paths), Brave, Helium, Thunderbird (incl. Flatpak), VSCodium and other
+#   VS Code forks (since 6.0.2), Docker Desktop (the Electron app; "docker prune" is covered by local_docker), DNS cache (system.dns_cache), bash/zsh/fish/vim, VLC,
 #   KDE, LibreOffice, Transmission, Discord/Slack/Zoom, Claude Code.
 # * Dangerous stock options this config keeps OFF and protects against:
 #   System -> Cache targets ~/.cache broadly (would remove uv, JetBrains indexes and
-#   any ML model cache); System -> Logs / rotated logs touch /var/log (audit trail);
+#   any ML model cache); System -> Rotated logs recurses ALL of /var/log, including rotated audit and
+#   fail2ban logs (the keep list protects them);
 #   journald and dnf.autoremove alter system state; Free disk space and Memory are
 #   slow and pointless on btrfs/SSD; the new deep-scan options can delete venv and
 #   node_modules directories inside your projects.
