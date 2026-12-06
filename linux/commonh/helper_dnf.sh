@@ -28,12 +28,22 @@
 if [[ -z "${HELPER_DNF_LOADED:-}" ]]; then
     HELPER_DNF_LOADED=1
 
+    REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+    HOME_DIR="$(getent passwd "${REAL_USER}" | cut -d: -f6)"
+    NBDIR="${HOME_DIR}/nb"
+    CODEPROJECTS_DIR="${NBDIR}/CodeProjects"
+    SYSUPDATE_CODE_BASE_DIR="${CODEPROJECTS_DIR}/system_update"
+    GETTER_DIR="${SYSUPDATE_CODE_BASE_DIR}/linux/commong"
+    # Reads one getter from GETTER_DIR; prints its result, or the fallback ($2) if missing.
+    get() { if [ -r "${GETTER_DIR}/$1.sh" ]; then sh "${GETTER_DIR}/$1.sh" 2>/dev/null || echo "${2:-}"; else echo "${2:-}"; fi; }
+
 
     # shellcheck source=/dev/null
     source "$(dirname "${BASH_SOURCE[0]}")/helper_array.sh"
     # source "${SYSUPDATE_CODE_BASE_DIR}/linux/commonh/helper_array.sh"
 
     require_fedora() {
+        DISTRO="$(get get_distro_name unknown)"
         if [[ "${DISTRO,,}" != *fedora* ]]; then
             log_die "This step uses dnf/RPM Fusion and only supports Fedora (detected: ${DISTRO:-unknown})."
         fi
