@@ -23,6 +23,12 @@
 #             BleachBit RPM if one is published. Does NOT back up, reset or rewrite
 #             any configuration or cleaner, needs no home directory (works from a
 #             root shell too), and exits 0 when already up to date.
+#   --clean-install  start from a truly clean slate: back everything up, then REMOVE the
+#             bleachbit package, the signing key, the updater and all BleachBit config
+#             (user and root), and install again. Personal cleaners in
+#             ~/.config/bleachbit/cleaners are kept (see CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS).
+#             Passing the option is the confirmation; nothing is asked. The backup
+#             directory is printed in the log.
 #   --debug   trace every command (set -x) when troubleshooting.
 # With no option the script does the full fresh setup described above.
 #
@@ -46,6 +52,7 @@ set -Eeuo pipefail
 ORIGINAL_ARGS=("$@")
 VERIFY_ONLY=false
 UPDATE_ONLY=false
+CLEAN_INSTALL=false
 DEBUG=false
 
 usage() {
@@ -60,11 +67,15 @@ while [ $# -gt 0 ]; do
         --filename-timestamp=*) FILENAME_TIMESTAMP="${1#*=}"; shift ;;
         --verify-setup)         VERIFY_ONLY=true; shift ;;
         --update)               UPDATE_ONLY=true; shift ;;
+        --clean-install)        CLEAN_INSTALL=true; shift ;;
         --debug)                DEBUG=true; shift ;;
         -h|--help)              usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
 done
+if ${CLEAN_INSTALL} && { ${UPDATE_ONLY} || ${VERIFY_ONLY}; }; then
+    echo "--clean-install cannot be combined with --update or --verify-setup" >&2; exit 2
+fi
 
 ##################################################################################
 # Inferred variables
@@ -146,7 +157,11 @@ trap 'log_error "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 # Updater location. Must be root-owned and NOT inside a user-writable directory,
 # because a root timer executes it (a user-writable script run by root is a
 # privilege-escalation hole).
-KEEP_DOWNLOADS=10                          # archived RPM directories to keep (0 = keep all)
+# --clean-install keeps ~/.config/bleachbit/cleaners: those files come from OTHER setup
+# scripts (and from you), not from BleachBit. They are backed up either way.
+# Set to false to wipe the whole config directory.
+CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS=true
+KEEP_DOWNLOADS=5                          # archived RPM directories to keep (0 = keep all)
 UPDATER_PATH="/usr/local/libexec/bleachbit-update"
 UPDATER_UNIT_NAME="bleachbit-update"
 UPDATER_TIMER_CALENDAR="weekly"           # systemd OnCalendar= value
@@ -283,6 +298,42 @@ backup_existing() {
         log_info "Personal cleaners found (left untouched): $(cd "${HOME_DIR}/.config/bleachbit/cleaners" && ls -- *.xml | tr '\n' ' ')"
     fi
     chown -R "${REAL_USER}:${REAL_GROUP}" "${BLEACHBIT_BACKUP_DIR_BASE}"
+}
+
+##################################################################################
+# Clean install (--clean-install)
+##################################################################################
+# Runs AFTER backup_existing and BEFORE reset_existing: removes what a normal run
+# leaves in place (the package, the rest of the config directories, the signing key).
+wipe_bleachbit_state() {
+    log_header "Clean install: removing the package and all BleachBit state"
+    local dir pk
+    systemctl disable --now "${UPDATER_UNIT_NAME}.timer" >/dev/null 2>&1 || true
+    if rpm_is_installed bleachbit; then
+        # Keep dependencies (clean_requirements_on_remove=0): other software may share them.
+        dnf remove -y --setopt=clean_requirements_on_remove=0 bleachbit
+    fi
+    for dir in "${HOME_DIR}/.config/bleachbit" "${ROOT_HOME}/.config/bleachbit"; do
+        [ -d "${dir}" ] || continue
+        # Guard against an empty or wrong HOME turning this into a dangerous rm.
+        case "${dir}" in
+            /.config/bleachbit|//.config/bleachbit|"") log_die "refusing to delete suspicious path '${dir}'" ;;
+        esac
+        if ${CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS}; then
+            find "${dir}" -mindepth 1 -maxdepth 1 ! -name cleaners -exec rm -rf -- {} +
+            log_info "wiped ${dir} (kept cleaners/)"
+        else
+            rm -rf -- "${dir}"
+            log_info "removed ${dir}"
+        fi
+    done
+    # Drop the signing key too, so the updater imports a fresh, verified copy.
+    rpmkeys --delete "${BLEACHBIT_KEY_FPR}" >/dev/null 2>&1 || true
+    for pk in $(rpm -qa 'gpg-pubkey-2b4d4c9d*' 'gpg-pubkey-d6d447b02b4d4c9d*' 2>/dev/null); do
+        rpm -e "${pk}" >/dev/null 2>&1 || true
+    done
+    rm -rf -- /var/cache/bleachbit-update
+    log_success "Clean slate ready (backup: ${BLEACHBIT_CURRENT_BACKUP_DIR})"
 }
 
 ##################################################################################
@@ -1193,6 +1244,7 @@ require_fedora
 require_commands
 log_header "BleachBit setup ($(date '+%F %T'); user ${REAL_USER}; log ${BLEACHBIT_LOG_FILE})"
 backup_existing
+if ${CLEAN_INSTALL}; then wipe_bleachbit_state; fi
 reset_existing
 write_updater
 write_units
@@ -1284,6 +1336,13 @@ verify_setup
 #   itself changes. Version comparison ignores the ".fcNN" tag that appears only in the
 #   RPM file name (the package's own release is e.g. "1.1"); comparing the file-name
 #   form made every installed copy look outdated.
+# * --clean-install: backup first (same backup as a normal run), then `dnf remove
+#   bleachbit` (dependencies are kept), wipe ~/.config/bleachbit and /root/.config/
+#   bleachbit (except cleaners/ unless CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS=false),
+#   remove the RPM-keyring copy of the signing key, then run the normal setup, which
+#   downloads, verifies and installs everything again. A normal run reinstalls the
+#   package in place and only resets bleachbit.ini, the updater, units and local_*
+#   cleaners.
 # * bleachbit.ini comments are lost when BleachBit rewrites the file; the permanent
 #   documentation is bleachbit.ini.README beside it.
 #
@@ -1312,6 +1371,9 @@ verify_setup
 # Troubleshooting/Debugging/Testing/Commands
 ##################################################################################
 # Routine update (for update_all):   bash bleachbit.sh --update
+# Truly clean install:               bash bleachbit.sh --clean-install
+# Restore from a backup:             copy from ${SCRIPT_DATA}/backups/bleachbit/bleachbit_<timestamp>/ ;
+#   original paths are preserved below it, e.g. .../home/<user>/.config/bleachbit
 # Run only the checks:               ./bleachbit.sh --verify-setup
 # Setup log / backups:               ${SCRIPT_DATA}/logs/bleachbit/  and  .../backups/bleachbit/
 # List everything BleachBit offers:  bleachbit --list-cleaners
