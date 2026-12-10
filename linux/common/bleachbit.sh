@@ -23,6 +23,12 @@
 #             BleachBit RPM if one is published. Does NOT back up, reset or rewrite
 #             any configuration or cleaner, needs no home directory (works from a
 #             root shell too), and exits 0 when already up to date.
+#   --clean-install  start from a truly clean slate: back everything up, then REMOVE the
+#             bleachbit package, the signing key, the updater and all BleachBit config
+#             (user and root), and install again. Personal cleaners in
+#             ~/.config/bleachbit/cleaners are kept (see CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS).
+#             Passing the option is the confirmation; nothing is asked. The backup
+#             directory is printed in the log.
 #   --debug   trace every command (set -x) when troubleshooting.
 # With no option the script does the full fresh setup described above.
 #
@@ -46,6 +52,7 @@ set -Eeuo pipefail
 ORIGINAL_ARGS=("$@")
 VERIFY_ONLY=false
 UPDATE_ONLY=false
+CLEAN_INSTALL=false
 DEBUG=false
 
 usage() {
@@ -60,11 +67,15 @@ while [ $# -gt 0 ]; do
         --filename-timestamp=*) FILENAME_TIMESTAMP="${1#*=}"; shift ;;
         --verify-setup)         VERIFY_ONLY=true; shift ;;
         --update)               UPDATE_ONLY=true; shift ;;
+        --clean-install)        CLEAN_INSTALL=true; shift ;;
         --debug)                DEBUG=true; shift ;;
         -h|--help)              usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
 done
+if ${CLEAN_INSTALL} && { ${UPDATE_ONLY} || ${VERIFY_ONLY}; }; then
+    echo "--clean-install cannot be combined with --update or --verify-setup" >&2; exit 2
+fi
 
 ##################################################################################
 # Inferred variables
@@ -146,7 +157,11 @@ trap 'log_error "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 # Updater location. Must be root-owned and NOT inside a user-writable directory,
 # because a root timer executes it (a user-writable script run by root is a
 # privilege-escalation hole).
-KEEP_DOWNLOADS=10                          # archived RPM directories to keep (0 = keep all)
+# --clean-install keeps ~/.config/bleachbit/cleaners: those files come from OTHER setup
+# scripts (and from you), not from BleachBit. They are backed up either way.
+# Set to false to wipe the whole config directory.
+CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS=true
+KEEP_DOWNLOADS=5                          # archived RPM directories to keep (0 = keep all)
 UPDATER_PATH="/usr/local/libexec/bleachbit-update"
 UPDATER_UNIT_NAME="bleachbit-update"
 UPDATER_TIMER_CALENDAR="weekly"           # systemd OnCalendar= value
@@ -173,7 +188,6 @@ PRESET_USER=(
     thunderbird.cache thunderbird.vacuum
     vscode.cache vscode.logs
     kde.cache thumbnails.cache
-    "${CLEANER_PREFIX}librewolf_xdg.cache"
     "${CLEANER_PREFIX}neovim.logs" "${CLEANER_PREFIX}neovim.cache"
     "${CLEANER_PREFIX}pycharm.logs" "${CLEANER_PREFIX}pycharm.tmp" "${CLEANER_PREFIX}pycharm.crash"
     "${CLEANER_PREFIX}obsidian.cache"
@@ -185,7 +199,7 @@ PRESET_USER=(
 )
 PRESET_ROOT=(
     "${CLEANER_PREFIX}coredump.dumps"
-    dns.cache
+    system.dns_cache
 )
 
 # Keep list ("whitelist"): paths BleachBit must never touch, even if a cleaner or
@@ -201,11 +215,13 @@ KEEP_USER=(
     "folder|${HOME_DIR}/.cache/whisper"
 )
 KEEP_ROOT=(
-    "folder|/var/log/audit"                        # auditd trail
-    "folder|/var/log/fail2ban"
-    "folder|/var/log/clamav"
-    "file|/var/log/lynis.log"
-    "file|/var/log/lynis-report.dat"
+    # The whole of /var/log. BleachBit matches keep-list folders only on path
+    # boundaries and files only by exact name, so "/var/log/fail2ban" can never
+    # protect "/var/log/fail2ban.log-20261101" or "/var/log/clamav-freshclam.log.1",
+    # and rotated names change every cycle. Protecting the whole directory is the only
+    # reliable way to keep the auditd/fail2ban/ClamAV/Lynis trail safe from the stock
+    # "System -> Rotated logs" option. Effect: that one option does nothing for root.
+    "folder|/var/log"
 )
 
 ##################################################################################
@@ -279,9 +295,45 @@ backup_existing() {
     # Personal cleaners (~/.config/bleachbit/cleaners) are the user's own work and
     # are backed up above but never deleted; they may duplicate ours.
     if compgen -G "${HOME_DIR}/.config/bleachbit/cleaners/*.xml" >/dev/null; then
-        log_warn "Personal cleaners exist in ~/.config/bleachbit/cleaners; check them for duplicates of the local_* cleaners."
+        log_info "Personal cleaners found (left untouched): $(cd "${HOME_DIR}/.config/bleachbit/cleaners" && ls -- *.xml | tr '\n' ' ')"
     fi
     chown -R "${REAL_USER}:${REAL_GROUP}" "${BLEACHBIT_BACKUP_DIR_BASE}"
+}
+
+##################################################################################
+# Clean install (--clean-install)
+##################################################################################
+# Runs AFTER backup_existing and BEFORE reset_existing: removes what a normal run
+# leaves in place (the package, the rest of the config directories, the signing key).
+wipe_bleachbit_state() {
+    log_header "Clean install: removing the package and all BleachBit state"
+    local dir pk
+    systemctl disable --now "${UPDATER_UNIT_NAME}.timer" >/dev/null 2>&1 || true
+    if rpm_is_installed bleachbit; then
+        # Keep dependencies (clean_requirements_on_remove=0): other software may share them.
+        dnf remove -y --setopt=clean_requirements_on_remove=0 bleachbit
+    fi
+    for dir in "${HOME_DIR}/.config/bleachbit" "${ROOT_HOME}/.config/bleachbit"; do
+        [ -d "${dir}" ] || continue
+        # Guard against an empty or wrong HOME turning this into a dangerous rm.
+        case "${dir}" in
+            /.config/bleachbit|//.config/bleachbit|"") log_die "refusing to delete suspicious path '${dir}'" ;;
+        esac
+        if ${CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS}; then
+            find "${dir}" -mindepth 1 -maxdepth 1 ! -name cleaners -exec rm -rf -- {} +
+            log_info "wiped ${dir} (kept cleaners/)"
+        else
+            rm -rf -- "${dir}"
+            log_info "removed ${dir}"
+        fi
+    done
+    # Drop the signing key too, so the updater imports a fresh, verified copy.
+    rpmkeys --delete "${BLEACHBIT_KEY_FPR}" >/dev/null 2>&1 || true
+    for pk in $(rpm -qa 'gpg-pubkey-2b4d4c9d*' 'gpg-pubkey-d6d447b02b4d4c9d*' 2>/dev/null); do
+        rpm -e "${pk}" >/dev/null 2>&1 || true
+    done
+    rm -rf -- /var/cache/bleachbit-update
+    log_success "Clean slate ready (backup: ${BLEACHBIT_CURRENT_BACKUP_DIR})"
 }
 
 ##################################################################################
@@ -471,11 +523,21 @@ rpmkeys --import "${WORK}/key-verified.asc"
 # is off), so this explicit check is the real gate.
 CHK="$(rpmkeys --checksig "${WORK}/${RPM_NAME}" 2>&1 || true)"
 grep -q 'digests signatures OK' <<<"${CHK}" || die "RPM signature verification failed: ${CHK}"
-SIGLINE="$(rpm -qpi --nosignature "${WORK}/${RPM_NAME}" 2>/dev/null | grep -i '^Signature' || true)"
-if [ -n "${SIGLINE}" ]; then
-    grep -qi "${KEY_ID_SHORT}" <<<"${SIGLINE}" || die "signed by an unexpected key: ${SIGLINE}"
+# Best-effort: name the signing key. The format of `rpm -qpi` differs between rpm
+# versions (rpm 6 prints a bare "Signature :" label), so this only rejects a package
+# that clearly names a DIFFERENT key. When no key can be read it relies on the
+# `rpmkeys --checksig` above, which already requires a key in the RPM keyring.
+SIGINFO="$(rpm -qpi --nosignature "${WORK}/${RPM_NAME}" 2>/dev/null | grep -iA3 '^Signature' || true)"
+SIGIDS="$(grep -oiE '[0-9a-f]{40}|key id +[0-9a-f]{8,16}' <<<"${SIGINFO}" | grep -oiE '[0-9a-f]{8,40}$' | tr 'A-F' 'a-f' | sort -u || true)"
+if [ -z "${SIGIDS}" ]; then
+    info "note: this rpm does not print the signing key in package metadata; relying on rpmkeys --checksig"
 else
-    info "note: could not read the Signature line; relying on rpmkeys --checksig"
+    OURS=false
+    for sid in ${SIGIDS}; do
+        # A 8/16-digit key id and the 40-digit fingerprint are all SUFFIXES of the fingerprint.
+        case "${KEY_FPR,,}" in *"${sid}") OURS=true ;; esac
+    done
+    ${OURS} || die "signed by an unexpected key: ${SIGIDS//$'\n'/ }"
 fi
 
 # Sanity: it must really be the bleachbit package for noarch.
@@ -663,32 +725,6 @@ stage_cleaners() {
         "superproductivity super-productivity superProductivity" \
         "~/.config/superProductivity" "~/.var/app/com.super_productivity.SuperProductivity/config/superProductivity"
 
-    # --- LibreWolf in the new XDG location ---------------------------------------
-    # LibreWolf uses ~/.config/librewolf/librewolf on new installs; the legacy
-    # ~/.librewolf wins when present (stock cleaner covers that one). Cache only.
-    cat > "${CLEANER_STAGE_DIR}/${P}librewolf_xdg.xml" <<'XML'
-<?xml version="1.0" encoding="UTF-8"?>
-<cleaner id="local_librewolf_xdg" os="linux">
-  <label>LibreWolf (XDG paths)</label>
-  <description>Web browser installed with the newer XDG directory layout</description>
-  <running type="exe" os="unix">librewolf</running>
-  <running type="exe" os="unix">librewolf-bin</running>
-  <var name="cache">
-    <value search="glob" os="linux">~/.cache/librewolf/*</value>
-    <value search="glob" os="linux">~/.var/app/io.gitlab.librewolf-community/cache/librewolf/*</value>
-  </var>
-  <option id="cache">
-    <label>Cache</label>
-    <description>Delete the cache</description>
-    <action command="delete" search="walk.all" path="$$cache$$/cache2/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/startupCache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/shader-cache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/OfflineCache/"/>
-    <action command="delete" search="walk.all" path="$$cache$$/thumbnails/"/>
-  </option>
-</cleaner>
-XML
-
     # --- Flatpak -------------------------------------------------------------------
     cat > "${CLEANER_STAGE_DIR}/${P}flatpak.xml" <<'XML'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -820,7 +856,6 @@ XML
     <label>Logs</label>
     <description>Delete the logs</description>
     <action command="delete" search="file" path="~/.local/state/nvim/log"/>
-    <action command="delete" search="file" path="~/.local/state/nvim/lsp.log"/>
     <action command="delete" search="glob" path="~/.local/state/nvim/*.log"/>
   </option>
   <option id="cache">
@@ -944,8 +979,6 @@ XML
     <description>Delete the logs</description>
     <action command="delete" search="glob" path="~/.local/state/syncthing/*.log"/>
     <action command="delete" search="glob" path="~/.config/syncthing/*.log"/>
-    <action command="delete" search="glob" path="~/.local/state/syncthing/panic-*.log"/>
-    <action command="delete" search="glob" path="~/.config/syncthing/panic-*.log"/>
   </option>
 </cleaner>
 XML
@@ -1077,7 +1110,9 @@ units_iec            = True    show KiB/MiB instead of kB/MB.
 [tree]       Pre-ticked cleaner options (same as ticking them in the GUI; used by
              `bleachbit --preset --clean`). Only caches, logs and vacuuming.
 [whitelist/paths]  The "keep list": paths BleachBit never touches. Entries come in
-             pairs N_type (file or folder) and N_path.
+             pairs N_type (file or folder) and N_path. A folder protects everything
+             below it (matched on path boundaries); a file matches one exact name.
+             Root's list protects all of /var/log (audit trail, fail2ban, ClamAV).
 
 Deliberately NOT set: first_start and [preserve_languages]. BleachBit fills them in
 from your locale on first start; a wrong value there would let the Localizations
@@ -1101,10 +1136,13 @@ verify_setup() {
     if rpm_is_installed bleachbit; then check_pass "bleachbit RPM installed ($(rpm -q --qf '%{VERSION}-%{RELEASE}' bleachbit))"
     else check_fail "bleachbit RPM not installed"; fi
 
-    local sig
-    sig="$(rpm -qi bleachbit 2>/dev/null | grep -i '^Signature' || true)"
-    if grep -qi "${BLEACHBIT_KEY_ID_SHORT}" <<<"${sig}"; then check_pass "package signed by the expected key (${BLEACHBIT_KEY_ID_SHORT})"
-    else check_warn "could not confirm signing key from 'rpm -qi' (${sig:-no Signature line}); the updater verified it at install time"; fi
+    # Re-verify the archived RPM against the RPM keyring (independent of install time).
+    local arch_rpm
+    arch_rpm="$(find "${BLEACHBIT_DOWNLOADS_DIR_BASE}" -name 'bleachbit-*.rpm' 2>/dev/null | sort | tail -n 1)"
+    if [ -n "${arch_rpm}" ]; then
+        if rpmkeys --checksig "${arch_rpm}" 2>&1 | grep -q 'digests signatures OK'; then check_pass "archived RPM passes rpmkeys --checksig ($(basename "${arch_rpm}"))"
+        else check_fail "archived RPM fails rpmkeys --checksig: ${arch_rpm}"; fi
+    else check_warn "no archived RPM found under ${BLEACHBIT_DOWNLOADS_DIR_BASE} to re-verify"; fi
 
     if rpm -qa 'gpg-pubkey*' --qf '%{SUMMARY}\n' 2>/dev/null | grep -qi 'ziem'; then check_pass "maintainer key present in the RPM keyring"
     else check_warn "maintainer key not found in the RPM keyring"; fi
@@ -1117,7 +1155,7 @@ verify_setup() {
         check_fail "a stock cleaner under ${BLEACHBIT_SYSTEM_CLEANERS_DIR} was modified (rpm -V bleachbit | grep cleaners)"
     else check_pass "stock cleaners untouched (package-owned files match the RPM)"; fi
 
-    bleachbit --version >/dev/null 2>&1 && check_pass "bleachbit runs: $(bleachbit --version 2>/dev/null | head -n1)" \
+    bleachbit --version >/dev/null 2>&1 && check_pass "bleachbit runs: $(bleachbit --version 2>/dev/null | grep -m1 -i version)" \
         || check_fail "bleachbit --version failed"
 
     # Cleaners ---------------------------------------------------------------------
@@ -1159,12 +1197,16 @@ verify_setup() {
     "${UPDATER_PATH}" --check >/dev/null 2>&1 && check_pass "updater --check works (network + page parsing OK)" \
         || check_warn "updater --check failed (offline, or bleachbit.org layout changed)"
 
-    # Keep list actually protects audit logs ------------------------------------------------
-    if [ -d /var/log/audit ]; then
-        if bleachbit --preview system.logs system.rotated_logs 2>/dev/null | grep -qE '/var/log/(audit|fail2ban|clamav)'; then
-            check_fail "keep list is NOT protecting /var/log/{audit,fail2ban,clamav} (section name may have changed in this BleachBit version)"
-        else check_pass "keep list protects audit/fail2ban/clamav logs from system log cleaners"; fi
-    else check_warn "no /var/log/audit; keep-list protection not testable"; fi
+    # Keep list: System -> Rotated logs (the only stock option that touches /var/log)
+    # must not be able to delete anything there. BleachBit prints protected files as
+    # "Skip ..." and files it would remove as "Delete ..."; only the latter counts.
+    local offenders
+    offenders="$(bleachbit --preview system.rotated_logs 2>/dev/null | grep -E '^(Delete|Truncate) ' | grep -F ' /var/log/' | head -n 5 || true)"
+    if [ -z "${offenders}" ]; then check_pass "keep list protects /var/log (audit, fail2ban, ClamAV, Lynis) from System -> Rotated logs"
+    else
+        check_fail "System -> Rotated logs would still delete files under /var/log (keep list not effective):"
+        printf '    %s\n' "${offenders}"
+    fi
 
     # SSD hygiene (informational) ------------------------------------------------------------
     if [ -f "${GETTER_DIR}/get_ssd_present.sh" ] && [ "$(sh "${GETTER_DIR}/get_ssd_present.sh" 2>/dev/null)" = "true" ]; then
@@ -1202,6 +1244,7 @@ require_fedora
 require_commands
 log_header "BleachBit setup ($(date '+%F %T'); user ${REAL_USER}; log ${BLEACHBIT_LOG_FILE})"
 backup_existing
+if ${CLEAN_INSTALL}; then wipe_bleachbit_state; fi
 reset_existing
 write_updater
 write_units
@@ -1234,13 +1277,19 @@ verify_setup
 #   /root as "~" and would not see per-user cleaners, and (2) the upstream author
 #   states the "unrecognized cleaner" security prompt is not shown for system-dir
 #   cleaners. Files not owned by the RPM survive BleachBit upgrades.
-# * Stock cleaners that already cover your tools (not duplicated): LibreWolf (legacy
-#   ~/.librewolf), Brave, Helium, Thunderbird (incl. Flatpak), VSCodium and other
-#   VS Code forks (since 6.0.2), Docker files, DNS cache, bash/zsh/fish/vim, VLC,
+# * Stock cleaners that already cover your tools (not duplicated; checked against the
+#   6.0.6 source): LibreWolf (legacy, XDG and Flatpak paths), Brave, Helium, Thunderbird (incl. Flatpak), VSCodium and other
+#   VS Code forks (since 6.0.2), Docker Desktop (the Electron app; "docker prune" is covered by local_docker), DNS cache (system.dns_cache), bash/zsh/fish/vim, VLC,
 #   KDE, LibreOffice, Transmission, Discord/Slack/Zoom, Claude Code.
+# * Keep list for root = all of /var/log. BleachBit matches folders on path boundaries
+#   and files by exact name, so rotated names such as fail2ban.log-20261101 or
+#   clamav-freshclam.log.2 cannot be protected by name (an earlier version tried and
+#   the verification step caught it). Consequence: System -> Rotated logs never deletes
+#   anything for root. Remove the entry from KEEP_ROOT if you want that option back.
 # * Dangerous stock options this config keeps OFF and protects against:
 #   System -> Cache targets ~/.cache broadly (would remove uv, JetBrains indexes and
-#   any ML model cache); System -> Logs / rotated logs touch /var/log (audit trail);
+#   any ML model cache); System -> Rotated logs recurses ALL of /var/log, including rotated audit and
+#   fail2ban logs (the keep list protects them);
 #   journald and dnf.autoremove alter system state; Free disk space and Memory are
 #   slow and pointless on btrfs/SSD; the new deep-scan options can delete venv and
 #   node_modules directories inside your projects.
@@ -1287,6 +1336,13 @@ verify_setup
 #   itself changes. Version comparison ignores the ".fcNN" tag that appears only in the
 #   RPM file name (the package's own release is e.g. "1.1"); comparing the file-name
 #   form made every installed copy look outdated.
+# * --clean-install: backup first (same backup as a normal run), then `dnf remove
+#   bleachbit` (dependencies are kept), wipe ~/.config/bleachbit and /root/.config/
+#   bleachbit (except cleaners/ unless CLEAN_INSTALL_KEEP_PERSONAL_CLEANERS=false),
+#   remove the RPM-keyring copy of the signing key, then run the normal setup, which
+#   downloads, verifies and installs everything again. A normal run reinstalls the
+#   package in place and only resets bleachbit.ini, the updater, units and local_*
+#   cleaners.
 # * bleachbit.ini comments are lost when BleachBit rewrites the file; the permanent
 #   documentation is bleachbit.ini.README beside it.
 #
@@ -1315,6 +1371,9 @@ verify_setup
 # Troubleshooting/Debugging/Testing/Commands
 ##################################################################################
 # Routine update (for update_all):   bash bleachbit.sh --update
+# Truly clean install:               bash bleachbit.sh --clean-install
+# Restore from a backup:             copy from ${SCRIPT_DATA}/backups/bleachbit/bleachbit_<timestamp>/ ;
+#   original paths are preserved below it, e.g. .../home/<user>/.config/bleachbit
 # Run only the checks:               ./bleachbit.sh --verify-setup
 # Setup log / backups:               ${SCRIPT_DATA}/logs/bleachbit/  and  .../backups/bleachbit/
 # List everything BleachBit offers:  bleachbit --list-cleaners
