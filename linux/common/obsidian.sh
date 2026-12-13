@@ -16,6 +16,13 @@
 #   6. Adds a tray autostart entry, MIME handler, BleachBit cleaner and a weekly
 #      systemd user timer that updates the plugins (the sandbox has no network).
 #
+# Install methods (--install-method, default flatpak):
+#   flatpak  : sandboxed, network off, updated by your Flatpak timers. Recommended.
+#   appimage : official AppImage from obsidianmd/obsidian-releases, downloaded with
+#              SHA-256 verification (refuses to install without a published digest),
+#              ClamAV scan, one stable filename, integrated into Gear Lever, and Gear
+#              Lever's GitHub update source set through its CLI. No sandbox.
+#
 # Sample calls (assuming the standard variables below are what you use):
 #   (a) every option:
 #       bash "${COMMON_DIR}/obsidian.sh" --real-user "$USER" \
@@ -26,6 +33,11 @@
 #       bash "${COMMON_DIR}/obsidian.sh" --verify-setup
 #   (d) update community plugins only (this is what the systemd timer runs):
 #       bash "${COMMON_DIR}/obsidian.sh" --update-plugins
+#   (e) AppImage + Gear Lever instead of Flatpak:
+#       bash "${COMMON_DIR}/obsidian.sh" --install-method appimage
+#   (f) read-only report of the vault's current plugins / config-only backup:
+#       bash "${COMMON_DIR}/obsidian.sh" --audit-vault
+#       bash "${COMMON_DIR}/obsidian.sh" --backup-vault-config
 #
 # Note on section order: "Named Options processing" comes BEFORE the variables,
 # because --real-user and --filename-timestamp feed into every path below.
@@ -36,7 +48,7 @@ set -euo pipefail
 # Named Options processing
 ##################################################################################
 ORIGINAL_ARGS=("$@")        # kept so ensure_real_user can re-run us as the real user
-RUN_MODE="setup"            # setup | verify | update-plugins
+RUN_MODE="setup"            # setup | verify | update-plugins | audit | backup-vault
 VAULT_DIR_OVERRIDE=""
 
 usage() {
@@ -48,6 +60,9 @@ while [ "$#" -gt 0 ]; do
     --real-user)          REAL_USER="${2:?--real-user needs a value}"; shift 2 ;;
     --filename-timestamp) FILENAME_TIMESTAMP="${2:?--filename-timestamp needs a value}"; shift 2 ;;
     --vault-dir)          VAULT_DIR_OVERRIDE="${2:?--vault-dir needs a value}"; shift 2 ;;
+    --install-method)     OBSIDIAN_INSTALL_METHOD="${2:?--install-method needs flatpak or appimage}"; shift 2 ;;
+    --audit-vault)        RUN_MODE="audit"; shift ;;
+    --backup-vault-config) RUN_MODE="backup-vault"; shift ;;
     --verify-setup)       RUN_MODE="verify"; shift ;;
     --update-plugins)     RUN_MODE="update-plugins"; shift ;;
     -h|--help)            usage; exit 0 ;;
@@ -83,10 +98,19 @@ OBSIDIAN_CURRENT_BACKUP_DIR="${OBSIDIAN_BACKUP_DIR_BASE}/obsidian_${FILENAME_TIM
 OBSIDIAN_CURRENT_LOG_DIR="${OBSIDIAN_LOG_DIR_BASE}/obsidian_${FILENAME_TIMESTAMP}"
 
 # --- Obsidian-specific settings ---
+OBSIDIAN_INSTALL_METHOD="${OBSIDIAN_INSTALL_METHOD:-flatpak}"   # flatpak | appimage
 OBSIDIAN_FLATPAK_ID="md.obsidian.Obsidian"
+# AppImage method only:
+OBSIDIAN_APPIMAGE_REPO="obsidianmd/obsidian-releases"
+OBSIDIAN_APPIMAGE_NAME="Obsidian.AppImage"             # ONE stable name: launcher/MIME/OpenSnitch rules survive updates
+GEARLEVER_ID="it.mijorus.gearlever"
+GEARLEVER_REPO_FILENAME='Obsidian-*.AppImage'          # Gear Lever "Release file name"
+# Optional ntfy topic URL: push notification when the plugin timer updates something or fails.
+OBSIDIAN_NTFY_URL="${OBSIDIAN_NTFY_URL:-}"
 OBSIDIAN_SCRIPT_PATH="${COMMON_DIR}/obsidian.sh"
 OBSIDIAN_APPIMAGES_DIR="${HOME_DIR}/AppImages"        # where old AppImages are looked for
 OBSIDIAN_VAULT_DIR="${VAULT_DIR_OVERRIDE:-${NBDIR}/Syncthing/Obsidian}"
+OBSIDIAN_APPIMAGE="${OBSIDIAN_APPIMAGES_DIR}/${OBSIDIAN_APPIMAGE_NAME}"
 
 # Sandbox network. "off" = Obsidian (and every plugin) cannot reach the internet. Plugins are
 # updated by the host-side timer instead. Flip to "on" only for a temporary need.
@@ -139,19 +163,42 @@ declare -A PLUGIN_REPO=(
   [tray]="dragonwocky/obsidian-tray"
   # Optional (disabled by default):
   [dataview]="blacksmithgu/obsidian-dataview"
+  # Kanban: the original repo is archived; community-archive/obsidian-kanban continues it.
   [obsidian-kanban]="mgmeyers/obsidian-kanban"
+  # Habit tracking in plain Markdown (alternatives to Super Productivity's habits):
+  [obsidian-tracker]="pyrochlore/obsidian-tracker"            # charts/streaks from daily notes
+  [heatmap-calendar]="richardsl/heatmap-calendar-obsidian"    # heatmap; needs Dataview
+  [quickadd]="chhoumann/quickadd"                             # fast capture
   [obsidian-excalidraw-plugin]="zsviczian/obsidian-excalidraw-plugin"
   [obsidian-linter]="platers/obsidian-linter"
   [obsidian-reminder-plugin]="uphy/obsidian-reminder"
+)
+
+# Pin a plugin to an exact release tag. Calendar: the newest tag is a 2021-era 2.0.0 beta,
+# the stable line is 1.5.x. ("v" is tried automatically if the tag has no "v" prefix.)
+declare -A PLUGIN_PIN=(
+  [calendar]="1.5.10"
 )
 
 ##################################################################################
 # Inferred variables
 ##################################################################################
 LOG_FILE="${OBSIDIAN_CURRENT_LOG_DIR}/obsidian.log"
+case "${OBSIDIAN_INSTALL_METHOD}" in
+  flatpak|appimage) ;;
+  *) echo "Unsupported install method '${OBSIDIAN_INSTALL_METHOD}' (use flatpak or appimage)." >&2; exit 2 ;;
+esac
 FLATPAK_APP_DIR="${HOME_DIR}/.var/app/${OBSIDIAN_FLATPAK_ID}"
 FLATPAK_OBSIDIAN_CONFIG_DIR="${FLATPAK_APP_DIR}/config/obsidian"
-LEGACY_OBSIDIAN_CONFIG_DIR="${HOME_DIR}/.config/obsidian"   # AppImage / rpm / snap-less installs
+LEGACY_OBSIDIAN_CONFIG_DIR="${HOME_DIR}/.config/obsidian"   # AppImage / rpm profile
+if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
+  APP_CONFIG_DIR="${FLATPAK_OBSIDIAN_CONFIG_DIR}"               # profile the running app uses
+else
+  APP_CONFIG_DIR="${LEGACY_OBSIDIAN_CONFIG_DIR}"
+fi
+OBSIDIAN_APPIMAGE_ACTUAL="${OBSIDIAN_APPIMAGE}"                 # Gear Lever may move/rename it; refreshed after integrate
+ENV_D_FILE="${HOME_DIR}/.config/environment.d/obsidian-wayland.conf"
+CHANGED_FILE="${OBSIDIAN_CURRENT_DOWNLOADS_DIR}/changed.txt"    # plugins updated in this run (for ntfy)
 AUTOSTART_FILE="${HOME_DIR}/.config/autostart/${OBSIDIAN_FLATPAK_ID}.desktop"
 SYSTEMD_USER_DIR="${HOME_DIR}/.config/systemd/user"
 BLEACHBIT_CLEANER_FILE="${HOME_DIR}/.config/bleachbit/cleaners/obsidian_flatpak.xml"
@@ -225,6 +272,44 @@ write_if_changed() {
   fi
   install -D -m "${mode}" "${tmp}" "${dest}"; rm -f "${tmp}"
   log_success "written: ${dest}"
+}
+
+# gh_api_to_file <url> <dest>: GitHub API call; an exported GH_TOKEN lifts the 60/hour limit.
+gh_api_to_file() {
+  local url="$1" dest="$2"
+  local args=(-fsSL --proto '=https' --retry 3 --retry-delay 2 --max-time 60 -H 'Accept: application/vnd.github+json')
+  [ -z "${GH_TOKEN:-}" ] || args+=(-H "Authorization: Bearer ${GH_TOKEN}")
+  curl "${args[@]}" -o "${dest}" "${url}"
+}
+
+notify_ntfy() {   # fire-and-forget: a notification outage must never fail the job
+  [ -n "${OBSIDIAN_NTFY_URL}" ] || return 0
+  curl -fsS --max-time 15 -d "$1" "${OBSIDIAN_NTFY_URL}" >/dev/null 2>&1 || true
+}
+
+is_elf() { [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
+
+gl() {   # Gear Lever CLI (native binary if present, otherwise the Flatpak)
+  if command -v gearlever >/dev/null 2>&1; then gearlever "$@"; else flatpak run "${GEARLEVER_ID}" "$@"; fi
+}
+
+gearlever_find_obsidian_path() {   # path of the Obsidian AppImage Gear Lever manages, if any
+  local json
+  json="$(gl --list-installed --json 2>/dev/null)" || return 1
+  python3 - "${json}" <<'PYEOF'
+import json, os, sys
+try:
+    for item in json.loads(sys.argv[1]).get("installed", []):
+        name, path = str(item.get("name", "")), str(item.get("path", ""))
+        if path and ("obsidian" in name.lower() or os.path.basename(path).lower().startswith("obsidian")):
+            print(path)
+            raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+raise SystemExit(1)
+PYEOF
 }
 
 plugin_version() {  # prints the version in a plugin's manifest.json, or "none"
@@ -323,8 +408,12 @@ reset_old_installs() {
   done
   [ "${HAS_RPM}" = true ]  && { log_info "removing rpm"; sudo dnf remove -y obsidian; }
   [ "${HAS_SNAP}" = true ] && { log_info "removing snap"; sudo snap remove --purge obsidian; }
-  # AppImage/rpm profile is separate from the Flatpak one; the backup above has it.
-  rm -rf -- "${LEGACY_OBSIDIAN_CONFIG_DIR}"
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
+    # The old AppImage/rpm profile is separate from the Flatpak one; the backup has it.
+    rm -rf -- "${LEGACY_OBSIDIAN_CONFIG_DIR}"
+  elif [ "${HAS_FLATPAK}" = true ]; then
+    log_warn "The Flatpak copy is still installed. Remove it later with: flatpak uninstall --delete-data ${OBSIDIAN_FLATPAK_ID}"
+  fi
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${HOME_DIR}/.local/share/applications" 2>/dev/null || true
   log_warn "If Gear Lever still lists an Obsidian entry, remove it there once (it only tracked the deleted file)."
 }
@@ -373,7 +462,6 @@ preflight() {
   [ -d "${OBSIDIAN_VAULT_DIR}" ] || log_die "Vault folder not found: ${OBSIDIAN_VAULT_DIR} (it must exist before this script runs)."
   [ -w "${OBSIDIAN_VAULT_DIR}" ] || log_die "Vault folder is not writable: ${OBSIDIAN_VAULT_DIR}"
   OBSIDIAN_VAULT_DIR="$(readlink -f "${OBSIDIAN_VAULT_DIR}")"   # Flatpak needs the real path
-  mkdir -p "${OBSIDIAN_VAULT_DIR}/.obsidian"
 
   local id
   for id in "${OBSIDIAN_PLUGINS_ENABLED[@]}"; do
@@ -394,7 +482,16 @@ preflight() {
     gnome*) log_warn "GNOME has no tray by default: install the AppIndicator/KStatusNotifierItem extension." ;;
     *)      log_warn "Desktop '${DESKTOP}': make sure a StatusNotifier-capable tray is running." ;;
   esac
+}
+
+# Package installs happen only in a real setup run, never in --verify-setup.
+install_prereqs() {
   dnf_install_packages curl python3 flatpak
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ]; then
+    # Type-2 AppImages need libfuse2 to mount themselves.
+    if [ -n "$(dnf_available_names fuse-libs 2>/dev/null || true)" ]; then dnf_install_packages fuse-libs
+    else log_warn "fuse-libs not found in the repos; the AppImage may need --appimage-extract-and-run."; fi
+  fi
 }
 
 install_flatpak_app() {
@@ -411,11 +508,105 @@ install_flatpak_app() {
   fi
 }
 
+install_gearlever_if_needed() {
+  if command -v gearlever >/dev/null 2>&1 || flatpak info "${GEARLEVER_ID}" >/dev/null 2>&1; then return 0; fi
+  log_info "Installing Gear Lever (needed for the AppImage method)"
+  if [ "$(flatpak_scope)" = "system" ]; then
+    sudo flatpak install --system -y flathub "${GEARLEVER_ID}"
+  else
+    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+    flatpak install --user -y flathub "${GEARLEVER_ID}"
+  fi
+}
+
+# Picks the plain x86_64/aarch64 AppImage from a release JSON; prints version, name, url, sha256.
+select_appimage_asset() {
+  python3 - "$1" "$(uname -m)" <<'PYEOF'
+import json, re, sys
+data = json.load(open(sys.argv[1], encoding="utf-8")); arch = sys.argv[2]
+version = data.get("tag_name", "").lstrip("v")
+assets = data.get("assets", [])
+if arch == "x86_64":
+    cand = [a for a in assets if re.fullmatch(r"Obsidian-[0-9][^/]*\.AppImage", a.get("name", "")) and not re.search(r"arm|aarch64", a.get("name", ""), re.I)]
+elif arch == "aarch64":
+    cand = [a for a in assets if re.fullmatch(r"Obsidian-[0-9][^/]*(?:arm64|aarch64)[^/]*\.AppImage", a.get("name", ""), re.I)]
+else:
+    cand = []
+if not version or len(cand) != 1:
+    raise SystemExit("expected exactly one AppImage asset for " + arch + ", found " + str(len(cand)))
+a = cand[0]; d = a.get("digest") or ""
+print(version); print(a["name"]); print(a["browser_download_url"]); print(d.split(":", 1)[1] if d.startswith("sha256:") else "")
+PYEOF
+}
+
+install_appimage_app() {
+  log_header "Install Obsidian (AppImage + Gear Lever)"
+  install_gearlever_if_needed
+  local work="${OBSIDIAN_CURRENT_DOWNLOADS_DIR}/appimage" meta version name url digest actual
+  mkdir -p "${work}" "${OBSIDIAN_APPIMAGES_DIR}"
+  gh_api_to_file "https://api.github.com/repos/${OBSIDIAN_APPIMAGE_REPO}/releases/latest" "${work}/release.json" \
+    || log_die "Cannot read the latest Obsidian release (rate limit? export GH_TOKEN)."
+  meta="$(select_appimage_asset "${work}/release.json")" || log_die "Could not identify the official AppImage asset."
+  { read -r version; read -r name; read -r url; read -r digest; } <<< "${meta}"
+  case "${url}" in
+    https://github.com/${OBSIDIAN_APPIMAGE_REPO}/releases/download/*) ;;
+    *) log_die "Unexpected download URL: ${url}" ;;
+  esac
+  # No published digest = nothing to verify against = no install (use the Flatpak instead).
+  [ -n "${digest}" ] || log_die "GitHub published no SHA-256 for ${name}; refusing an unverifiable download."
+  log_info "Obsidian ${version}: ${name}"
+  download_file "${url}" "${work}/${name}"
+  actual="$(sha256sum "${work}/${name}" | cut -d' ' -f1)"
+  [ "${actual}" = "${digest}" ] || log_die "SHA-256 mismatch for ${name} (expected ${digest}, got ${actual})"
+  log_success "SHA-256 verified"
+  scan_downloaded_file "${work}/${name}" || log_die "${name} failed the ClamAV scan"
+  is_elf "${work}/${name}" || log_die "${name} is not an ELF binary"
+  install -m 755 "${work}/${name}" "${OBSIDIAN_APPIMAGE}.new"
+  mv -f "${OBSIDIAN_APPIMAGE}.new" "${OBSIDIAN_APPIMAGE}"
+
+  # Integrate, then ask Gear Lever where it put the file (it may move/rename it).
+  local help_text; help_text="$(gl --help 2>&1 || true)"
+  if grep -q -- '--integrate' <<< "${help_text}"; then
+    gl --integrate "${OBSIDIAN_APPIMAGE}" || log_warn "Gear Lever --integrate failed; integrate it once in the GUI."
+  else
+    log_warn "This Gear Lever has no --integrate; update it or integrate manually."
+  fi
+  OBSIDIAN_APPIMAGE_ACTUAL="$(gearlever_find_obsidian_path || true)"
+  [ -n "${OBSIDIAN_APPIMAGE_ACTUAL}" ] || OBSIDIAN_APPIMAGE_ACTUAL="${OBSIDIAN_APPIMAGE}"
+  log_info "AppImage path: ${OBSIDIAN_APPIMAGE_ACTUAL}"
+
+  # The step you used to do by hand ("Update Management"): GitHub source + file pattern.
+  if grep -q -- '--set-update-source' <<< "${help_text}"; then
+    if gl --set-update-source "${OBSIDIAN_APPIMAGE_ACTUAL}" --manager GithubUpdater \
+         "repo=${OBSIDIAN_APPIMAGE_REPO}" "repo_filename=${GEARLEVER_REPO_FILENAME}" "allow_prereleases=0"; then
+      log_success "Gear Lever update source set (${OBSIDIAN_APPIMAGE_REPO} / ${GEARLEVER_REPO_FILENAME})"
+    else
+      log_warn "set-update-source failed. In Gear Lever > Obsidian > Update Management enter: ${OBSIDIAN_APPIMAGE_REPO} and ${GEARLEVER_REPO_FILENAME}"
+    fi
+  else
+    log_warn "This Gear Lever has no --set-update-source. In Update Management enter: ${OBSIDIAN_APPIMAGE_REPO} and ${GEARLEVER_REPO_FILENAME}"
+  fi
+}
+
+# AppImage method: ELECTRON_OZONE_PLATFORM_HINT=auto = native Wayland. It applies to every Electron
+# app of the user session and takes effect at the next login. (Flatpak uses OBSIDIAN_USE_WAYLAND.)
+configure_wayland_env() {
+  [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] || return 0
+  if [ "${OBSIDIAN_USE_WAYLAND}" = "1" ]; then
+    write_if_changed "${ENV_D_FILE}" 644 <<EOF
+# Native Wayland for Electron apps (written by obsidian.sh)
+ELECTRON_OZONE_PLATFORM_HINT=auto
+EOF
+  else
+    rm -f -- "${ENV_D_FILE}"
+  fi
+}
+
 # App-level registry: tells Obsidian which vault to open. A new random vault ID is created
 # only when this vault path is not registered yet (the ID keys per-vault browser state).
 configure_app_registry() {
   log_header "App registry (obsidian.json)"
-  python3 - "${FLATPAK_OBSIDIAN_CONFIG_DIR}/obsidian.json" "${OBSIDIAN_VAULT_DIR}" "${OBSIDIAN_WINDOW_FRAME}" <<'PYEOF'
+  python3 - "${APP_CONFIG_DIR}/obsidian.json" "${OBSIDIAN_VAULT_DIR}" "${OBSIDIAN_WINDOW_FRAME}" <<'PYEOF'
 import json, os, secrets, sys, time
 path, vault, frame = sys.argv[1:4]
 vault_id = None
@@ -430,7 +621,7 @@ vault_id = vault_id or secrets.token_hex(8)
 data = {
     "vaults": {vault_id: {"path": vault, "ts": int(time.time() * 1000), "open": True}},
     "frame": frame,
-    "updateDisabled": True,   # Flatpak updates the app; the in-app updater must stay off
+    "updateDisabled": True,   # undocumented key (from memory): harmless if ignored; also switch it off in Settings > About
 }
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with open(path, "w", encoding="utf-8") as fh:
@@ -467,38 +658,43 @@ configure_vault() {
   log_info "appearance.json: ${r}"
 }
 
-# fetch_plugin <id>: download latest GitHub release files, verify, scan, install if changed.
+# fetch_plugin <id>: download the release files, verify, scan, install if changed.
 # Never touches data.json (your plugin settings).
 fetch_plugin() {
-  local id="$1" repo="${PLUGIN_REPO[$1]}"
+  local id="$1" repo="${PLUGIN_REPO[$1]}" pin="${PLUGIN_PIN[$1]:-}"
   local work="${OBSIDIAN_CURRENT_DOWNLOADS_DIR}/${id}" dest="${OBSIDIAN_VAULT_DIR}/.obsidian/plugins/${id}"
-  local api="${work}/release.json" kind name url digest actual tag listing
+  local api="${work}/release.json" base="https://api.github.com/repos/${repo}/releases"
+  local name url digest actual tag listing
   mkdir -p "${work}"
-  download_file "https://api.github.com/repos/${repo}/releases/latest" "${api}"
+  if [ -n "${pin}" ]; then
+    gh_api_to_file "${base}/tags/${pin}" "${api}" || gh_api_to_file "${base}/tags/v${pin}" "${api}" \
+      || log_die "${id}: pinned tag '${pin}' not found in ${repo} (edit PLUGIN_PIN)"
+  else
+    gh_api_to_file "${base}/latest" "${api}" \
+      || log_die "${id}: cannot read the latest release of ${repo} (rate limit? export GH_TOKEN)"
+  fi
+  tag="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tag_name",""))' "${api}")"
+  if [ -z "${pin}" ] && printf '%s' "${tag}" | grep -qiE '(alpha|beta|rc)[.0-9-]*$'; then
+    log_die "${id}: latest release '${tag}' is a pre-release; add the plugin to PLUGIN_PIN"
+  fi
 
   listing="$(python3 - "${api}" <<'PYEOF'
 import json, sys
-rel = json.load(open(sys.argv[1]))
-print("TAG||%s|" % rel.get("tag_name", ""))
-for a in rel.get("assets", []):
+for a in json.load(open(sys.argv[1])).get("assets", []):
     if a["name"] in ("main.js", "manifest.json", "styles.css"):
-        print("ASSET|%s|%s|%s" % (a["name"], a["browser_download_url"], a.get("digest") or ""))
+        print("%s|%s|%s" % (a["name"], a["browser_download_url"], a.get("digest") or ""))
 PYEOF
 )"
-  while IFS='|' read -r kind name url digest; do
-    case "${kind}" in
-      TAG) tag="${url}"; continue ;;
-      ASSET)
-        download_file "${url}" "${work}/${name}"
-        actual="$(sha256sum "${work}/${name}" | cut -d' ' -f1)"
-        if [ -n "${digest}" ]; then
-          [ "${digest#sha256:}" = "${actual}" ] || log_die "${id}/${name}: SHA-256 mismatch (expected ${digest#sha256:}, got ${actual})"
-        else
-          log_warn "${id}/${name}: release publishes no digest; recorded sha256 ${actual}"
-        fi
-        scan_downloaded_file "${work}/${name}" || log_die "${id}/${name}: failed the ClamAV scan"
-        ;;
-    esac
+  while IFS='|' read -r name url digest; do
+    [ -n "${name}" ] || continue
+    download_file "${url}" "${work}/${name}"
+    actual="$(sha256sum "${work}/${name}" | cut -d' ' -f1)"
+    if [ -n "${digest}" ]; then
+      [ "${digest#sha256:}" = "${actual}" ] || log_die "${id}/${name}: SHA-256 mismatch (expected ${digest#sha256:}, got ${actual})"
+    else
+      log_warn "${id}/${name}: release publishes no digest; recorded sha256 ${actual}"
+    fi
+    scan_downloaded_file "${work}/${name}" || log_die "${id}/${name}: failed the ClamAV scan"
   done <<< "${listing}"
 
   [ -f "${work}/main.js" ] && [ -f "${work}/manifest.json" ] || log_die "${id}: release ${tag:-?} lacks main.js/manifest.json"
@@ -513,7 +709,12 @@ PYEOF
     if ! cmp -s "${work}/${f}" "${dest}/${f}" 2>/dev/null; then install -m 644 "${work}/${f}" "${dest}/${f}"; changed=1; fi
   done
   after="$(plugin_version "${dest}/manifest.json")"
-  if [ "${changed}" -eq 1 ]; then log_success "${id}: ${before} -> ${after}"; else log_info "${id}: up to date (${after})"; fi
+  if [ "${changed}" -eq 1 ]; then
+    log_success "${id}: ${before} -> ${after}"
+    echo "${id} ${before}->${after}" >> "${CHANGED_FILE}"
+  else
+    log_info "${id}: up to date (${after})"
+  fi
 }
 
 install_plugins() {
@@ -549,6 +750,8 @@ configure_autostart() {
     *)   [ "${RAM_PROFILE}" != "low" ] && want=true ;;
   esac
   array_contains tray "${OBSIDIAN_PLUGINS_ENABLED[@]}" || want=false   # no tray plugin = a window would pop up
+  local exec_line="flatpak run ${OBSIDIAN_FLATPAK_ID}"
+  [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && exec_line="\"${OBSIDIAN_APPIMAGE_ACTUAL}\""
   if [ "${want}" = true ]; then
     # X-KDE-autostart-after=panel waits for Plasma's panel so the tray exists. The Tray
     # plugin's "hide on launch" then keeps the window hidden.
@@ -556,8 +759,8 @@ configure_autostart() {
 [Desktop Entry]
 Type=Application
 Name=Obsidian (tray)
-Exec=flatpak run ${OBSIDIAN_FLATPAK_ID}
-Icon=${OBSIDIAN_FLATPAK_ID}
+Exec=${exec_line}
+Icon=obsidian
 X-KDE-autostart-after=panel
 X-GNOME-Autostart-Delay=5
 StartupNotify=false
@@ -569,9 +772,15 @@ EOF
 
 configure_mime() {
   log_header "MIME handlers"
-  mimeapps_set_default "${OBSIDIAN_FLATPAK_ID}.desktop" x-scheme-handler/obsidian
+  local desktop_id="${OBSIDIAN_FLATPAK_ID}.desktop" found
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ]; then
+    found="$(find "${HOME_DIR}/.local/share/applications" -maxdepth 1 -iname '*obsidian*.desktop' 2>/dev/null | head -n1 || true)"
+    [ -n "${found}" ] || { log_warn "No Gear Lever launcher found; skipping MIME setup."; return 0; }
+    desktop_id="$(basename "${found}")"
+  fi
+  mimeapps_set_default "${desktop_id}" x-scheme-handler/obsidian
   # The Flathub desktop file also claims text/markdown. Keep .md files in your editor.
-  if [ "$(xdg-mime query default text/markdown 2>/dev/null)" = "${OBSIDIAN_FLATPAK_ID}.desktop" ]; then
+  if [ "$(xdg-mime query default text/markdown 2>/dev/null)" = "${desktop_id}" ]; then
     mimeapps_forget text/markdown
     log_warn "Obsidian had become the default for .md files; cleared it. Pick your editor for text/markdown if prompted."
   fi
@@ -584,6 +793,7 @@ configure_bleachbit() {
   fi
   # Caches only. NEVER add the config folder itself: it holds the vault registry and settings.
   local c="~/.var/app/${OBSIDIAN_FLATPAK_ID}/config/obsidian"
+  [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && c="~/.config/obsidian"
   write_if_changed "${BLEACHBIT_CLEANER_FILE}" 644 <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <cleaner id="obsidian_flatpak" os="linux">
@@ -607,6 +817,8 @@ EOF
 # service is sandboxed itself: it may write only the vault's .obsidian and the script-data folder.
 configure_update_timer() {
   log_header "Plugin update timer (systemd --user)"
+  local ntfy_env_line=""
+  [ -z "${OBSIDIAN_NTFY_URL}" ] || ntfy_env_line="Environment=OBSIDIAN_NTFY_URL=${OBSIDIAN_NTFY_URL}"
   write_if_changed "${SYSTEMD_USER_DIR}/obsidian-plugin-update.service" 644 <<EOF
 [Unit]
 Description=Update Obsidian community plugins in the managed vault
@@ -614,6 +826,7 @@ Description=Update Obsidian community plugins in the managed vault
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/bash ${OBSIDIAN_SCRIPT_PATH} --update-plugins --real-user ${REAL_USER} --vault-dir ${OBSIDIAN_VAULT_DIR}
+${ntfy_env_line}
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
@@ -644,11 +857,71 @@ EOF
 }
 
 ##################################################################################
+# Audit and config-only backup (read-only / no installs)
+##################################################################################
+audit_vault() {
+  [ -d "${OBSIDIAN_VAULT_DIR}/.obsidian" ] || log_die "No .obsidian folder in ${OBSIDIAN_VAULT_DIR}"
+  python3 - "${OBSIDIAN_VAULT_DIR}" <<'PYEOF'
+import json, pathlib, sys
+conf = pathlib.Path(sys.argv[1]) / ".obsidian"
+def load(name):
+    try:
+        return json.loads((conf / name).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print("%s: unreadable (%s)" % (name, exc)); return None
+core = load("core-plugins.json")
+if isinstance(core, dict):
+    print("Core plugins enabled:", ", ".join(sorted(k for k, v in core.items() if v is True)) or "none")
+elif isinstance(core, list):
+    print("Core plugins enabled:", ", ".join(sorted(map(str, core))))
+enabled = set(load("community-plugins.json") or [])
+print("\nCommunity plugin folders (E = listed as enabled):")
+for d in sorted(p for p in (conf / "plugins").glob("*") if p.is_dir()):
+    try:
+        m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        print("  [%s] %-28s v%-10s by %s" % ("E" if d.name in enabled else " ", d.name, m.get("version", "?"), m.get("author", "?")))
+    except Exception:
+        print("  [%s] %-28s (no readable manifest)" % ("E" if d.name in enabled else " ", d.name))
+print("\nRead-only report: nothing was changed.")
+PYEOF
+}
+
+# tar.gz of ONLY the vault's .obsidian folder (private permissions: it can hold plugin tokens).
+backup_vault_config() {
+  [ -d "${OBSIDIAN_VAULT_DIR}/.obsidian" ] || log_die "No .obsidian folder in ${OBSIDIAN_VAULT_DIR}"
+  mkdir -p "${OBSIDIAN_CURRENT_BACKUP_DIR}"; chmod 700 "${OBSIDIAN_CURRENT_BACKUP_DIR}"
+  local archive="${OBSIDIAN_CURRENT_BACKUP_DIR}/vault-dot-obsidian_${FILENAME_TIMESTAMP}.tar.gz"
+  tar -C "${OBSIDIAN_VAULT_DIR}" -czf "${archive}" .obsidian
+  chmod 600 "${archive}"
+  log_success "Config backup: ${archive}"
+  log_warn "It may contain credentials (e.g. Remotely Save). Keep it private."
+}
+
+##################################################################################
 # Verification
 ##################################################################################
 v_ok()   { VERIFY_PASS=$((VERIFY_PASS + 1)); log_success "PASS  $*"; }
 v_warn() { VERIFY_WARN=$((VERIFY_WARN + 1)); log_warn    "WARN  $*"; }
 v_fail() { VERIFY_FAIL=$((VERIFY_FAIL + 1)); log_error   "FAIL  $*"; }
+
+verify_appimage_method() {
+  local app tmp meta digest
+  app="$(gearlever_find_obsidian_path 2>/dev/null || true)"; [ -n "${app}" ] || app="${OBSIDIAN_APPIMAGE}"
+  if [ -x "${app}" ]; then v_ok "AppImage present: ${app}"; else v_fail "AppImage missing or not executable: ${app}"; fi
+  if gl --list-installed 2>/dev/null | grep -qi obsidian; then v_ok "Gear Lever lists Obsidian"; else v_warn "Gear Lever does not list Obsidian"; fi
+  if [ "${OBSIDIAN_USE_WAYLAND}" = "1" ]; then
+    grep -q '^ELECTRON_OZONE_PLATFORM_HINT=auto$' "${ENV_D_FILE}" 2>/dev/null && v_ok "Wayland drop-in present" || v_fail "Wayland drop-in missing"
+  fi
+  # Live comparison with the published digest; warning only so verification works offline.
+  tmp="$(mktemp)"
+  if [ -f "${app}" ] && gh_api_to_file "https://api.github.com/repos/${OBSIDIAN_APPIMAGE_REPO}/releases/latest" "${tmp}" 2>/dev/null \
+     && meta="$(select_appimage_asset "${tmp}" 2>/dev/null)"; then
+    digest="$(sed -n '4p' <<< "${meta}")"
+    if [ -n "${digest}" ] && [ "$(sha256sum "${app}" | cut -d' ' -f1)" = "${digest}" ]; then v_ok "AppImage matches the latest published digest"
+    else v_warn "AppImage differs from the latest release (an update may be pending)"; fi
+  else v_warn "Could not compare with the latest release (offline or rate limited)"; fi
+  rm -f "${tmp}"
+}
 
 verify_setup() {
   log_header "Verification"
@@ -685,7 +958,9 @@ verify_setup() {
 for ft in json.load(open(sys.argv[1])).get("folder_templates", []): print(ft.get("template",""))' "${obs}/plugins/templater-obsidian/data.json" 2>/dev/null || true)
   fi
 
-  if flatpak info "${OBSIDIAN_FLATPAK_ID}" >/dev/null 2>&1; then
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ]; then
+    verify_appimage_method
+  elif flatpak info "${OBSIDIAN_FLATPAK_ID}" >/dev/null 2>&1; then
     v_ok "Flatpak installed"
     ov="$(flatpak override --user --show "${OBSIDIAN_FLATPAK_ID}" 2>/dev/null || true)"
     if [ "${OBSIDIAN_NETWORK_ACCESS}" = "off" ]; then
@@ -695,14 +970,19 @@ for ft in json.load(open(sys.argv[1])).get("folder_templates", []): print(ft.get
     echo "${ov}" | grep -qF "${OBSIDIAN_VAULT_DIR}" && v_ok "vault path granted" || v_fail "vault path not granted"
   else v_fail "Flatpak ${OBSIDIAN_FLATPAK_ID} not installed"; fi
 
-  if grep -qF "\"${OBSIDIAN_VAULT_DIR}\"" "${FLATPAK_OBSIDIAN_CONFIG_DIR}/obsidian.json" 2>/dev/null || grep -qF "${OBSIDIAN_VAULT_DIR}" "${FLATPAK_OBSIDIAN_CONFIG_DIR}/obsidian.json" 2>/dev/null; then
+  if grep -qF "\"${OBSIDIAN_VAULT_DIR}\"" "${APP_CONFIG_DIR}/obsidian.json" 2>/dev/null || grep -qF "${OBSIDIAN_VAULT_DIR}" "${APP_CONFIG_DIR}/obsidian.json" 2>/dev/null; then
     v_ok "vault registered in obsidian.json"; else v_fail "vault not registered in obsidian.json"; fi
 
   [ -e "${AUTOSTART_FILE}" ] && v_ok "autostart entry present" || v_warn "no autostart entry (expected on low-RAM machines or with autostart=no)"
-  [ "$(xdg-mime query default x-scheme-handler/obsidian 2>/dev/null)" = "${OBSIDIAN_FLATPAK_ID}.desktop" ] && v_ok "obsidian:// handled by Flatpak" || v_warn "obsidian:// handler is not the Flatpak"
-  [ "$(xdg-mime query default text/markdown 2>/dev/null)" != "${OBSIDIAN_FLATPAK_ID}.desktop" ] && v_ok ".md files not hijacked by Obsidian" || v_fail "Obsidian is the default for text/markdown"
+  local scheme_handler md_handler
+  scheme_handler="$(xdg-mime query default x-scheme-handler/obsidian 2>/dev/null || true)"
+  md_handler="$(xdg-mime query default text/markdown 2>/dev/null || true)"
+  case "${scheme_handler}" in *bsidian*) v_ok "obsidian:// handled by ${scheme_handler}" ;; *) v_warn "obsidian:// handler is '${scheme_handler}'" ;; esac
+  case "${md_handler}" in *bsidian*) v_fail "Obsidian is the default for text/markdown" ;; *) v_ok ".md files not hijacked by Obsidian" ;; esac
   systemctl --user is-enabled obsidian-plugin-update.timer >/dev/null 2>&1 && v_ok "plugin update timer enabled" || v_warn "plugin update timer not enabled"
-  ls "${OBSIDIAN_APPIMAGES_DIR}"/[Oo]bsidian*.AppImage >/dev/null 2>&1 && v_warn "an Obsidian AppImage is still present" || v_ok "no leftover AppImage"
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
+    ls "${OBSIDIAN_APPIMAGES_DIR}"/[Oo]bsidian*.AppImage >/dev/null 2>&1 && v_warn "an Obsidian AppImage is still present" || v_ok "no leftover AppImage"
+  fi
 
   log_info "Verification: ${VERIFY_PASS} passed, ${VERIFY_WARN} warnings, ${VERIFY_FAIL} failed."
   [ "${VERIFY_FAIL}" -eq 0 ]
@@ -712,21 +992,38 @@ for ft in json.load(open(sys.argv[1])).get("folder_templates", []): print(ft.get
 # Run
 ##################################################################################
 case "${RUN_MODE}" in
+  audit)
+    audit_vault ;;
+  backup-vault)
+    backup_vault_config ;;
   verify)
     preflight; verify_setup ;;
   update-plugins)
     require_fedora
     [ -d "${OBSIDIAN_VAULT_DIR}/.obsidian" ] || log_die "No .obsidian folder in ${OBSIDIAN_VAULT_DIR}"
-    install_plugins ;;
+    mkdir -p "${OBSIDIAN_CURRENT_DOWNLOADS_DIR}"
+    # Subshell: log_die exits only the subshell, so we can still send the failure notification.
+    if ( install_plugins ); then
+      if [ -s "${CHANGED_FILE}" ]; then notify_ntfy "Obsidian plugins updated: $(tr '\n' ';' < "${CHANGED_FILE}")"; fi
+    else
+      notify_ntfy "Obsidian plugin update FAILED on $(hostname -s); see ${LOG_FILE}"
+      exit 1
+    fi ;;
   setup)
     preflight
+    install_prereqs
     detect_existing_installs
     stop_obsidian
     backup_everything
     reset_old_installs
     reset_vault_config
-    install_flatpak_app
-    apply_sandbox
+    if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
+      install_flatpak_app
+      apply_sandbox
+    else
+      install_appimage_app
+      configure_wayland_env
+    fi
     configure_app_registry
     configure_vault
     install_plugins
@@ -740,15 +1037,32 @@ case "${RUN_MODE}" in
     log_info "1) Launch Obsidian once. Click 'Turn on community plugins' (this switch is stored per device, not in the vault)."
     log_info "2) Syncthing: create .stglobal / .stignore as described in the Notes at the bottom of this script."
     log_info "3) Log file: ${LOG_FILE}; backup: ${OBSIDIAN_CURRENT_BACKUP_DIR} (delete it once you are happy; it may contain old plugin credentials)."
+    [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && log_info "4) Log out and in once so the Wayland environment.d drop-in applies."
     ;;
 esac
 
 ##################################################################################
 # Notes
 ##################################################################################
+# * Methods: --install-method flatpak (default) or appimage. The AppImage path exists because
+#   some people need plugins that launch host programs, which the sandbox blocks. Both paths
+#   share the vault, plugin and autostart logic. Gear Lever's CLI (--integrate,
+#   --set-update-source --manager GithubUpdater repo=... repo_filename=...) is checked with
+#   --help first; if this Gear Lever lacks it, the script prints the two GUI fields to enter.
 # * Why Flatpak, not AppImage: the Flathub build is verified by the Obsidian team, updates
 #   with your normal Flatpak timers, and can be locked down (no network, no $HOME). The
 #   AppImage has no sandbox, and Gear Lever updates need a manual repo mapping.
+# * What Obsidian talks to (its privacy policy says it collects no telemetry): releases.obsidian.md
+#   (update check), api.obsidian.md (licence lookups), github.com / raw.githubusercontent.com
+#   (plugin and theme directory, plugin deprecation list), and anything a plugin chooses to call.
+#   Sync/Publish hosts only if you pay for them. There is no telemetry switch to flip.
+#   Other scripts' "analytics": false / "telemetry": false keys in obsidian.json do not exist.
+# * Calendar is pinned to 1.5.10 because the newest tag is a 2021 beta. Pre-release tags are
+#   refused for unpinned plugins. Set GH_TOKEN to raise GitHub's 60 requests/hour limit.
+# * Tray plugin ID is "tray" (taken from your community-plugins.json), not "obsidian-tray".
+# * Habits without Super Productivity: Tasks recurrence ("🔁 every day") covers recurring
+#   todos. For streaks or a heatmap add obsidian-tracker or heatmap-calendar (the latter needs
+#   Dataview) from the registry. Super Productivity stays better for timers and Pomodoro.
 # * Why the network is off: Obsidian has no telemetry switch, but it contacts GitHub hosts
 #   at startup even with auto-update off, and Chromium fetches spellcheck dictionaries from
 #   Google. With the network unshared none of that can happen, and every plugin is contained
@@ -794,6 +1108,7 @@ esac
 #         .obsidian/workspace-mobile.json
 #         .obsidian/workspaces.json
 #         .obsidian/cache
+#         .trash
 #         (?d).DS_Store
 #     and on every device's vault create .stignore (it does NOT sync) containing one line:
 #         #include .stglobal
@@ -817,6 +1132,11 @@ esac
 # GitHub releases API:                          https://docs.github.com/en/rest/releases/releases
 # Syncthing ignore patterns:                    https://docs.syncthing.net/users/ignoring.html
 # BleachBit CleanerML:                          https://docs.bleachbit.org/doc/cleanerml.html
+# Gear Lever:                                   https://github.com/mijorus/gearlever
+# Obsidian privacy policy:                      https://obsidian.md/privacy
+# Obsidian Bases (replaces most Dataview tables): https://help.obsidian.md/bases
+# Tasks plugin docs:                            https://publish.obsidian.md/tasks
+# ELECTRON_OZONE_PLATFORM_HINT:                 https://www.electronjs.org/docs/latest/api/environment-variables
 # XDG autostart spec:                           https://specifications.freedesktop.org/autostart-spec/latest/
 #
 ##################################################################################
@@ -839,4 +1159,6 @@ esac
 # GitHub API rate limit (60/hour per IP, anonymous): wait an hour or run from another network.
 # Restore an old config:                copy back from the backup dir shown at the end of the run.
 # Hash a downloaded file by hand:       sha256sum <file>
+# Gear Lever (AppImage method): flatpak run it.mijorus.gearlever --help ; ... --list-installed --json
+# Verify only (no changes):             bash "${COMMON_DIR}/obsidian.sh" --verify-setup
 # Check MIME defaults:                  xdg-mime query default x-scheme-handler/obsidian
