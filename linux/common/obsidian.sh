@@ -1035,7 +1035,7 @@ case "${RUN_MODE}" in
     verify_setup || log_warn "Verification reported failures; see above."
     log_header "Next steps"
     log_info "1) Launch Obsidian once. Click 'Turn on community plugins' (this switch is stored per device, not in the vault)."
-    log_info "2) Syncthing: create .stglobal / .stignore as described in the Notes at the bottom of this script."
+    log_info "2) Syncthing: follow the ordered steps in the Notes at the bottom of this script (create .stignore BEFORE adding the folder)."
     log_info "3) Log file: ${LOG_FILE}; backup: ${OBSIDIAN_CURRENT_BACKUP_DIR} (delete it once you are happy; it may contain old plugin credentials)."
     [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && log_info "4) Log out and in once so the Wayland environment.d drop-in applies."
     ;;
@@ -1102,21 +1102,41 @@ esac
 # * Getter paths: the getters are called from GETTER_DIR ("linux/commong").
 #
 # Syncthing guidance (Syncthing itself is set up elsewhere):
-#   - Put a file named .stglobal INSIDE the vault (it syncs) with:
+#   Order of operations (do not skip the first two steps):
+#     1. Take a full copy of the vault OUTSIDE the synced folder (cp -a), then run this script on
+#        ONE primary desktop and open Obsidian once.
+#     2. In the vault root create .stignore (it never syncs, so repeat it on every device) with the
+#        patterns below BEFORE adding the folder to Syncthing. Ignore patterns inline, not via
+#        "#include": a missing include file stops the folder on a device where it has not arrived yet.
+#     3. Add the folder on the primary, share it. On each other device create the target folder and
+#        its .stignore FIRST, then accept the share into that existing folder (Syncthing starts
+#        scanning immediately; the Ignore Patterns tab only exists after the folder is created).
+#     4. Set new devices to Receive Only until the first sync shows Up to Date, then switch to
+#        Send & Receive. Never merge two diverged copies of a vault: move the old copy aside.
+#     5. Only then run this script on the other Linux machines (it converges: identical files are not
+#        rewritten). On macOS install Obsidian manually; plugin files arrive through the sync.
+#
+#   .stignore for Linux and macOS (same shared .obsidian):
 #         // per-device UI state
 #         .obsidian/workspace.json
 #         .obsidian/workspace-mobile.json
 #         .obsidian/workspaces.json
 #         .obsidian/cache
+#         // Android keeps its own config folder (see below)
+#         .obsidian-mobile
 #         .trash
 #         (?d).DS_Store
-#     and on every device's vault create .stignore (it does NOT sync) containing one line:
-#         #include .stglobal
-#   - Run this script on ONE desktop first, let Syncthing finish, then on the others.
-#   - Folder type: Send & Receive everywhere. Enable "Ignore Permissions" on the Android folder.
-#   - Versioning on the desktops: Staggered or Trash Can (Syncthing is not a backup).
-#   - Search the vault for "sync-conflict" now and then; Syncthing creates those files.
-#   - Android: Syncthing-Fork + Obsidian mobile; the Tray plugin is desktop-only and stays inert.
+#
+#   Android (Syncthing-Fork + Obsidian mobile): give the phone its OWN config folder so desktop and
+#   phone settings never overwrite each other. Right after opening the vault the first time, set
+#   Settings > Files and links > Override config folder to ".obsidian-mobile" and restart Obsidian,
+#   then install Tasks/Templater/Calendar in-app (the Tray plugin is desktop-only). Enable
+#   "Ignore Permissions" on the Android folder. If you can pre-create .stignore on the phone, also
+#   put ".obsidian" and ".obsidian-mobile" in it so configs are never exchanged with the phone.
+#
+#   General: Staggered or Trash Can versioning on the desktops (sync is not backup); wait for
+#   "Up to Date" before editing the same note on another device; search the vault for
+#   "sync-conflict" now and then. A conflict copy of a .json file in .obsidian can simply be deleted.
 #
 ##################################################################################
 # Useful Links
