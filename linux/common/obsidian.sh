@@ -23,6 +23,18 @@
 #              ClamAV scan, one stable filename, integrated into Gear Lever, and Gear
 #              Lever's GitHub update source set through its CLI. No sandbox.
 #
+# Syncthing (automatic, through the LOCAL Syncthing REST API; other devices are never touched):
+#   * Writes the vault's .stignore (per-device UI state, Android's own config folder, .trash).
+#   * First machine ("primary"): creates the vault folder as Send Only with 30-day staggered
+#     versioning and shares it with the devices named in OBSIDIAN_SYNCTHING_SHARE_WITH
+#     (or asks in the terminal).
+#   * Every later machine ("secondary", detected because the primary's offer is pending):
+#     joins as Receive Only into the existing folder, waits for the first sync, lists what
+#     differs from the primary, asks you to type REVERT if anything outside .obsidian/ would be
+#     replaced, reverts, then switches itself to Send & Receive.
+#   * When all devices are Up to Date, run --syncthing-finalize on the primary.
+#   * Android is the one manual part (see Notes at the bottom).
+#
 # Sample calls (assuming the standard variables below are what you use):
 #   (a) every option:
 #       bash "${COMMON_DIR}/obsidian.sh" --real-user "$USER" \
@@ -38,6 +50,10 @@
 #   (f) read-only report of the vault's current plugins / config-only backup:
 #       bash "${COMMON_DIR}/obsidian.sh" --audit-vault
 #       bash "${COMMON_DIR}/obsidian.sh" --backup-vault-config
+#   (g) switch the primary's vault folder from Send Only to Send & Receive (after the sync):
+#       bash "${COMMON_DIR}/obsidian.sh" --syncthing-finalize
+#   (h) full backup of the notes into ${SCRIPT_DATA_BACKUPS} (the weekly timer runs this):
+#       bash "${COMMON_DIR}/obsidian.sh" --backup-vault-notes
 #
 # Note on section order: "Named Options processing" comes BEFORE the variables,
 # because --real-user and --filename-timestamp feed into every path below.
@@ -48,7 +64,7 @@ set -euo pipefail
 # Named Options processing
 ##################################################################################
 ORIGINAL_ARGS=("$@")        # kept so ensure_real_user can re-run us as the real user
-RUN_MODE="setup"            # setup | verify | update-plugins | audit | backup-vault
+RUN_MODE="setup"            # setup | verify | update-plugins | audit | backup-vault | backup-notes | syncthing-finalize
 VAULT_DIR_OVERRIDE=""
 
 usage() {
@@ -63,6 +79,8 @@ while [ "$#" -gt 0 ]; do
     --install-method)     OBSIDIAN_INSTALL_METHOD="${2:?--install-method needs flatpak or appimage}"; shift 2 ;;
     --audit-vault)        RUN_MODE="audit"; shift ;;
     --backup-vault-config) RUN_MODE="backup-vault"; shift ;;
+    --backup-vault-notes) RUN_MODE="backup-notes"; shift ;;
+    --syncthing-finalize) RUN_MODE="syncthing-finalize"; shift ;;
     --verify-setup)       RUN_MODE="verify"; shift ;;
     --update-plugins)     RUN_MODE="update-plugins"; shift ;;
     -h|--help)            usage; exit 0 ;;
@@ -117,9 +135,8 @@ OBSIDIAN_APPIMAGE="${OBSIDIAN_APPIMAGES_DIR}/${OBSIDIAN_APPIMAGE_NAME}"
 OBSIDIAN_NETWORK_ACCESS="off"                          # on | off
 # Native Wayland (crisp fractional scaling) instead of XWayland.
 OBSIDIAN_USE_WAYLAND="1"                               # 1 | 0
-# Start Obsidian hidden in the tray at login. "auto" skips low-RAM machines (Electron
-# stays resident, roughly a few hundred MB, even when the window is hidden).
-OBSIDIAN_AUTOSTART="auto"                              # auto | yes | no
+# Start Obsidian hidden in the tray at login on EVERY machine, so all machines behave the same.
+OBSIDIAN_AUTOSTART="yes"                               # yes | no
 OBSIDIAN_WINDOW_FRAME="hidden"                         # hidden | native | obsidian
 # Standard Markdown links ([text](relative/path.md)) instead of [[wikilinks]] for NEW links:
 # keeps notes readable in Joplin/Zettlr/VSCodium. Existing wikilinks are not rewritten.
@@ -127,6 +144,34 @@ OBSIDIAN_PORTABLE_LINKS="true"                         # true | false
 # Extra host folders the sandbox may READ (for attaching files). Flatpak names or paths.
 OBSIDIAN_READONLY_DIRS=("xdg-download")
 OBSIDIAN_PLUGIN_UPDATE_SCHEDULE="weekly"               # systemd OnCalendar expression
+
+# Chromium GPU acceleration. "auto" turns it off only on weak/old iGPUs (the one setting that
+# depends on the hardware; it is invisible in use). Use 0 or 1 to force the same everywhere.
+OBSIDIAN_GPU_MODE="auto"                               # auto | 0 | 1 (1 = GPU disabled)
+# KDE global shortcuts (they need a re-login to appear in System Settings > Shortcuts).
+OBSIDIAN_SHORTCUT_QUICK_NOTE="Meta+Alt+N"
+OBSIDIAN_SHORTCUT_SHOW="Meta+Alt+O"
+OBSIDIAN_VAULT_BACKUP_KEEP=8                           # local note backups kept (weekly)
+
+# --- Syncthing automation (see the Overview) ---
+OBSIDIAN_SYNCTHING_MODE="auto"                         # auto | off
+OBSIDIAN_SYNCTHING_FOLDER_ID="obsidian-vault"          # same on every device (secondaries adopt the offered ID)
+OBSIDIAN_SYNCTHING_FOLDER_LABEL="Obsidian"
+OBSIDIAN_SYNCTHING_SHARE_WITH=()                       # device NAMES as shown in Syncthing; empty = ask in the terminal
+OBSIDIAN_SYNCTHING_WAIT_MINUTES=30                     # how long a secondary waits for the first sync
+OBSIDIAN_SYNCTHING_VERSIONING_DAYS=30
+OBSIDIAN_SYNCTHING_CONFIG="${OBSIDIAN_SYNCTHING_CONFIG:-}"   # optional path to Syncthing's config.xml
+# Lines kept in <vault>/.stignore (existing lines of yours are never removed).
+STIGNORE_LINES=(
+  "// managed by obsidian.sh: per-device UI state, Android's own config folder, local trash"
+  ".obsidian/workspace.json"
+  ".obsidian/workspace-mobile.json"
+  ".obsidian/workspaces.json"
+  ".obsidian/cache"
+  ".obsidian-mobile"
+  ".trash"
+  "(?d).DS_Store"
+)
 
 # Community plugins to keep (order = load order). Everything else under
 # .obsidian/plugins/ is backed up, then removed. To add one, put its ID here; it must
@@ -203,6 +248,7 @@ AUTOSTART_FILE="${HOME_DIR}/.config/autostart/${OBSIDIAN_FLATPAK_ID}.desktop"
 SYSTEMD_USER_DIR="${HOME_DIR}/.config/systemd/user"
 BLEACHBIT_CLEANER_FILE="${HOME_DIR}/.config/bleachbit/cleaners/obsidian_flatpak.xml"
 VERIFY_PASS=0; VERIFY_WARN=0; VERIFY_FAIL=0
+ST_ROLE="unknown"      # off | unavailable | configured | primary | secondary
 
 ##################################################################################
 # Helpers
@@ -338,6 +384,367 @@ stop_obsidian() {
 }
 
 ##################################################################################
+# Syncthing automation
+##################################################################################
+# Everything goes through the LOCAL Syncthing REST API (the API key is read from the user's
+# config.xml). One embedded Python program does the work; it prints "KIND|message" lines that
+# st_log turns into coloured log lines. Exit codes: 0 ok, 3 Syncthing unreachable, 4 needs you.
+syncthing_py() {
+  ST_VAULT="${OBSIDIAN_VAULT_DIR}" ST_FOLDER_ID="${OBSIDIAN_SYNCTHING_FOLDER_ID}" \
+  ST_LABEL="${OBSIDIAN_SYNCTHING_FOLDER_LABEL}" \
+  ST_SHARE="$(IFS=,; echo "${OBSIDIAN_SYNCTHING_SHARE_WITH[*]:-}")" \
+  ST_DAYS="${OBSIDIAN_SYNCTHING_VERSIONING_DAYS}" ST_WAIT_MIN="${OBSIDIAN_SYNCTHING_WAIT_MINUTES}" \
+  ST_HOME="${HOME_DIR}" ST_CONFIG="${OBSIDIAN_SYNCTHING_CONFIG}" \
+  python3 - "$1" <<'PYEOF'
+import json, os, ssl, sys, time, urllib.error, urllib.request
+import xml.etree.ElementTree as ET
+
+ACTION = sys.argv[1]
+VAULT = os.path.realpath(os.environ["ST_VAULT"])
+FOLDER_ID = os.environ["ST_FOLDER_ID"]
+LABEL = os.environ["ST_LABEL"]
+SHARE = [x.strip().lower() for x in os.environ.get("ST_SHARE", "").split(",") if x.strip()]
+DAYS = int(os.environ.get("ST_DAYS", "30"))
+WAIT_MIN = int(os.environ.get("ST_WAIT_MIN", "30"))
+HOME = os.environ["ST_HOME"]
+CONF = os.environ.get("ST_CONFIG", "")
+
+
+def out(kind, msg):
+    print("%s|%s" % (kind, msg), flush=True)
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Api:
+    def __init__(self):
+        cands = [CONF, HOME + "/.local/state/syncthing/config.xml", HOME + "/.config/syncthing/config.xml"]
+        cfg = next((c for c in cands if c and os.path.isfile(c)), None)
+        if not cfg:
+            raise Unavailable("Syncthing config.xml not found")
+        gui = ET.parse(cfg).getroot().find("gui")
+        self.key = gui.findtext("apikey") if gui is not None else None
+        if not self.key:
+            raise Unavailable("no GUI API key in config.xml")
+        host, _, port = gui.findtext("address", "127.0.0.1:8384").rpartition(":")
+        if host in ("", "0.0.0.0", "[::]", "::"):
+            host = "127.0.0.1"
+        tls = gui.get("tls", "false") == "true"
+        self.base = "%s://%s:%s" % ("https" if tls else "http", host, port)
+        self.ctx = ssl._create_unverified_context() if tls else None   # loopback + self-signed cert
+        try:
+            self.call("GET", "/rest/system/ping")
+        except Exception as exc:
+            raise Unavailable("Syncthing API not reachable (%s)" % exc)
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers={"X-API-Key": self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30, context=self.ctx) as resp:
+            text = resp.read().decode()
+        return json.loads(text) if text.strip() else None
+
+
+def norm(path):
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def find_folder(api):
+    for f in api.call("GET", "/rest/config/folders"):
+        if norm(f["path"]) == VAULT or f["id"] == FOLDER_ID:
+            return f
+    return None
+
+
+def my_id(api):
+    return api.call("GET", "/rest/system/status")["myID"]
+
+
+def ask(prompt):
+    try:
+        with open("/dev/tty", "r+") as tty:
+            tty.write(prompt)
+            tty.flush()
+            return tty.readline().strip()
+    except OSError:
+        return None
+
+
+def put_folder(api, fid, ftype, device_ids):
+    cfg = api.call("GET", "/rest/config/defaults/folder")
+    cfg.update({"id": fid, "label": LABEL, "path": VAULT, "type": ftype, "fsWatcherEnabled": True,
+                "rescanIntervalS": 3600, "ignorePerms": False})
+    cfg["devices"] = [{"deviceID": d, "introducedBy": "", "encryptionPassword": ""} for d in device_ids]
+    cfg["versioning"] = {"type": "staggered",
+                         "params": {"maxAge": str(DAYS * 86400), "cleanInterval": "3600"},
+                         "cleanupIntervalS": 3600, "fsPath": "", "fsType": "basic"}
+    api.call("PUT", "/rest/config/folders/" + fid, cfg)
+
+
+def detect(api):
+    folder = find_folder(api)
+    if folder:
+        return "configured", folder
+    try:
+        pending = api.call("GET", "/rest/cluster/pending/folders") or {}
+    except urllib.error.HTTPError:
+        pending = {}
+    for fid, info in pending.items():
+        for dev, meta in (info.get("offeredBy") or {}).items():
+            if fid == FOLDER_ID or meta.get("label") == LABEL:
+                return "secondary", (fid, dev)
+    return "primary", None
+
+
+def wait_synced(api, fid, dev):
+    deadline = time.time() + WAIT_MIN * 60
+    stable, last = 0, ""
+    while time.time() < deadline:
+        st = api.call("GET", "/rest/db/status?folder=" + fid)
+        conns = api.call("GET", "/rest/system/connections").get("connections", {})
+        connected = conns.get(dev, {}).get("connected", False)
+        msg = "state=%s connected=%s global_files=%s still_needed=%s" % (
+            st.get("state"), connected, st.get("globalFiles"), st.get("needTotalItems"))
+        if msg != last:
+            out("INFO", msg)
+            last = msg
+        ok = (st.get("state") == "idle" and connected and st.get("globalFiles", 0) > 0
+              and st.get("needTotalItems", 0) == 0)
+        stable = stable + 1 if ok else 0
+        if stable >= 3:          # three quiet polls in a row = really synced, not just "not started"
+            return True
+        time.sleep(5)
+    return False
+
+
+def local_changed(api, fid):
+    names, page = [], 1
+    while True:
+        r = api.call("GET", "/rest/db/localchanged?folder=%s&page=%d&perpage=500" % (fid, page))
+        files = (r.get("files") if isinstance(r, dict) else r) or []
+        names += [f["name"] for f in files]
+        if len(files) < 500:
+            return names
+        page += 1
+
+
+def do_primary(api):
+    my = my_id(api)
+    devs = [d for d in api.call("GET", "/rest/config/devices") if d["deviceID"] != my]
+    chosen = []
+    if SHARE:
+        known = {}
+        for d in devs:
+            known[(d.get("name") or "").lower()] = d["deviceID"]
+            known[d["deviceID"].lower()] = d["deviceID"]
+        for want in SHARE:
+            if want in known:
+                chosen.append(known[want])
+            else:
+                out("WARN", "share target '%s' is not a configured Syncthing device" % want)
+    elif devs:
+        listing = "\n".join("  %d) %s" % (i + 1, d.get("name") or d["deviceID"][:7]) for i, d in enumerate(devs))
+        ans = ask("Share the vault with which devices?\n%s\nNumbers separated by commas, 'a' for all, Enter for none: " % listing)
+        if ans is None:
+            out("WARN", "no terminal: the folder is not shared yet; set OBSIDIAN_SYNCTHING_SHARE_WITH or share it in the web UI")
+        elif ans:
+            if ans.lower() == "a":
+                chosen = [d["deviceID"] for d in devs]
+            else:
+                idx = [int(x) - 1 for x in ans.replace(" ", "").split(",") if x.isdigit() and 0 < int(x) <= len(devs)]
+                chosen = [devs[i]["deviceID"] for i in idx]
+    put_folder(api, FOLDER_ID, "sendonly", [my] + chosen)
+    out("INFO", "folder '%s' created as Send Only (shared with %d device(s))" % (FOLDER_ID, len(chosen)))
+    out("INFO", "next: run this script on each other machine; when all show Up to Date, run --syncthing-finalize here")
+    return 0
+
+
+def do_secondary(api, fid, dev):
+    my = my_id(api)
+    put_folder(api, fid, "receiveonly", [my, dev])
+    out("INFO", "joined '%s' as Receive Only; waiting for the first sync (up to %d min)" % (fid, WAIT_MIN))
+    if not wait_synced(api, fid, dev):
+        out("WARN", "first sync not finished in time; re-run this script (safe) or watch the Syncthing UI")
+        return 4
+    names = local_changed(api, fid)
+    if names:
+        out("INFO", "%d local item(s) differ from the primary:" % len(names))
+        for n in names[:40]:
+            out("INFO", "  differs: " + n)
+        risky = [n for n in names if not n.startswith(".obsidian/")]
+        if risky:
+            ans = ask("%d item(s) outside .obsidian/ will be replaced or deleted by the primary's version.\nType REVERT to continue: " % len(risky))
+            if ans != "REVERT":
+                out("WARN", "not reverted. Copy anything you need into the primary's vault, then re-run.")
+                return 4
+        api.call("POST", "/rest/db/revert?folder=" + fid)
+        out("INFO", "reverted local changes to match the primary")
+        if not wait_synced(api, fid, dev):
+            out("WARN", "sync after revert not finished in time; re-run this script")
+            return 4
+        names = local_changed(api, fid)
+    if names:
+        out("WARN", "%d item(s) still differ; not switching to Send & Receive" % len(names))
+        return 4
+    folder = find_folder(api)
+    folder["type"] = "sendreceive"
+    api.call("PUT", "/rest/config/folders/" + fid, folder)
+    out("INFO", "this device is now Send & Receive")
+    return 0
+
+
+def do_finalize(api):
+    folder = find_folder(api)
+    if not folder:
+        out("FAIL", "the vault folder is not configured in Syncthing")
+        return 1
+    if folder["type"] == "sendreceive":
+        out("INFO", "already Send & Receive")
+        return 0
+    my = my_id(api)
+    conns = api.call("GET", "/rest/system/connections").get("connections", {})
+    names = {d["deviceID"]: (d.get("name") or d["deviceID"][:7]) for d in api.call("GET", "/rest/config/devices")}
+    ready, behind, offline = 0, [], []
+    for d in folder["devices"]:
+        did = d["deviceID"]
+        if did == my:
+            continue
+        if not conns.get(did, {}).get("connected"):
+            offline.append(names.get(did, did[:7]))
+            continue
+        comp = api.call("GET", "/rest/db/completion?folder=%s&device=%s" % (folder["id"], did)).get("completion", 0)
+        if comp >= 100:
+            ready += 1
+        else:
+            behind.append("%s (%.0f%%)" % (names.get(did, did[:7]), comp))
+    if offline:
+        out("WARN", "offline device(s), not checked: " + ", ".join(offline))
+    if behind or ready == 0:
+        out("WARN", "not finalized yet. Behind: %s; connected and complete: %d" % (", ".join(behind) or "none", ready))
+        return 4
+    folder["type"] = "sendreceive"
+    api.call("PUT", "/rest/config/folders/" + folder["id"], folder)
+    out("INFO", "folder is now Send & Receive; two-way sync is active")
+    return 0
+
+
+def do_status(api):
+    folder = find_folder(api)
+    if not folder:
+        out("WARN", "the vault folder is not configured in Syncthing on this machine")
+        return 0
+    st = api.call("GET", "/rest/db/status?folder=" + folder["id"])
+    out("PASS", "Syncthing folder '%s': type=%s state=%s" % (folder["id"], folder["type"], st.get("state")))
+    if folder["type"] != "sendreceive":
+        out("WARN", "folder type is %s; run --syncthing-finalize once all devices are Up to Date" % folder["type"])
+    my = my_id(api)
+    conns = api.call("GET", "/rest/system/connections").get("connections", {})
+    names = {d["deviceID"]: (d.get("name") or d["deviceID"][:7]) for d in api.call("GET", "/rest/config/devices")}
+    for d in folder["devices"]:
+        did = d["deviceID"]
+        if did == my:
+            continue
+        if not conns.get(did, {}).get("connected"):
+            out("WARN", "device %s is offline" % names.get(did, did[:7]))
+            continue
+        comp = api.call("GET", "/rest/db/completion?folder=%s&device=%s" % (folder["id"], did)).get("completion", 0)
+        out("PASS" if comp >= 100 else "WARN", "device %s: %.0f%% in sync" % (names.get(did, did[:7]), comp))
+    return 0
+
+
+try:
+    api = Api()
+except Unavailable as exc:
+    if ACTION == "detect":
+        print("ROLE|unavailable")
+        sys.exit(0)
+    out("WARN", str(exc))
+    sys.exit(3)
+
+try:
+    rc = 0
+    if ACTION == "detect":
+        print("ROLE|" + detect(api)[0])
+    elif ACTION == "setup":
+        role, info = detect(api)
+        if role == "configured":
+            out("INFO", "already configured (id=%s, type=%s)" % (info["id"], info["type"]))
+        elif role == "secondary":
+            rc = do_secondary(api, info[0], info[1])
+        else:
+            rc = do_primary(api)
+    elif ACTION == "finalize":
+        rc = do_finalize(api)
+    elif ACTION == "status":
+        rc = do_status(api)
+    sys.exit(rc)
+except urllib.error.HTTPError as exc:
+    out("FAIL", "Syncthing API error: %s %s" % (exc.code, exc.reason))
+    sys.exit(1)
+PYEOF
+}
+
+st_log() {
+  local kind msg
+  while IFS='|' read -r kind msg; do
+    case "${kind}" in
+      INFO) log_info "${msg}" ;;
+      WARN) log_warn "${msg}" ;;
+      FAIL) log_error "${msg}" ;;
+      PASS) log_success "${msg}" ;;
+      *)    echo "${kind}|${msg}" ;;
+    esac
+  done
+}
+
+st_run() { local rc=0; syncthing_py "$1" | st_log || rc=$?; return "${rc}"; }
+
+detect_syncthing_role() {
+  if [ "${OBSIDIAN_SYNCTHING_MODE}" = "off" ]; then ST_ROLE="off"; return 0; fi
+  ST_ROLE="$(syncthing_py detect 2>/dev/null | sed -n 's/^ROLE|//p' | head -n1 || true)"
+  ST_ROLE="${ST_ROLE:-unavailable}"
+  log_info "Syncthing role for this machine: ${ST_ROLE}"
+}
+
+# <vault>/.stignore is per device (it never syncs), so every machine writes the same managed
+# lines. Lines you add yourself are kept; missing managed lines are appended.
+write_stignore() {
+  local f="${OBSIDIAN_VAULT_DIR}/.stignore" line
+  [ -f "${f}" ] || : > "${f}"
+  for line in "${STIGNORE_LINES[@]}"; do
+    grep -qxF -- "${line}" "${f}" || printf '%s\n' "${line}" >> "${f}"
+  done
+  chmod 644 "${f}"
+  log_info ".stignore in place: ${f}"
+}
+
+syncthing_apply() {
+  case "${ST_ROLE}" in
+    off)         log_info "Syncthing automation disabled."; return 0 ;;
+    unavailable) log_warn "Syncthing is not reachable (not running, or no config.xml). Skipped; start it and re-run, or follow the manual steps in the Notes."; return 0 ;;
+    configured)  log_info "The vault folder is already configured in Syncthing here."; return 0 ;;
+  esac
+  log_header "Syncthing (${ST_ROLE})"
+  local rc=0
+  st_run setup || rc=$?
+  case "${rc}" in
+    0) ;;
+    3) log_warn "Syncthing became unreachable." ;;
+    4) log_warn "The Syncthing step needs your attention (see above). Re-running is safe." ;;
+    *) log_warn "The Syncthing step failed (exit ${rc})." ;;
+  esac
+}
+
+syncthing_finalize() {
+  log_header "Syncthing finalize"
+  [ "${ST_ROLE}" != "off" ] || { log_info "Syncthing automation disabled."; return 0; }
+  st_run finalize || log_warn "Not finalized (see above)."
+}
+
+##################################################################################
 # Backup
 ##################################################################################
 # Everything the script will change is copied first. The backup may contain
@@ -359,7 +766,7 @@ backup_everything() {
   # 3) Launchers, autostart entries, icons left by Gear Lever or manual installs.
   local f
   for f in "${EXISTING_DESKTOP_FILES[@]}" "${EXISTING_AUTOSTART_FILES[@]}" "${EXISTING_ICON_FILES[@]}" \
-           "${HOME_DIR}/.config/mimeapps.list" "${HOME_DIR}/.local/share/applications/mimeapps.list" \
+           "${HOME_DIR}/.config/mimeapps.list" "${HOME_DIR}/.local/share/applications/mimeapps.list" "${OBSIDIAN_VAULT_DIR}/.stignore" \
            "${BLEACHBIT_CLEANER_FILE}" "${SYSTEMD_USER_DIR}/obsidian-plugin-update.service" \
            "${SYSTEMD_USER_DIR}/obsidian-plugin-update.timer"; do
     [ -e "${f}" ] && backup_path_parents "${f}" "${OBSIDIAN_CURRENT_BACKUP_DIR}/files"
@@ -459,7 +866,16 @@ apply_sandbox() {
 preflight() {
   log_header "Preflight"
   require_fedora
-  [ -d "${OBSIDIAN_VAULT_DIR}" ] || log_die "Vault folder not found: ${OBSIDIAN_VAULT_DIR} (it must exist before this script runs)."
+  detect_syncthing_role
+  if [ ! -d "${OBSIDIAN_VAULT_DIR}" ]; then
+    # A fresh machine that is about to receive the vault through Syncthing has no folder yet.
+    if [ "${RUN_MODE}" = "setup" ] && [ "${ST_ROLE}" = "secondary" ]; then
+      log_info "Creating the empty vault folder; Syncthing will fill it: ${OBSIDIAN_VAULT_DIR}"
+      mkdir -p "${OBSIDIAN_VAULT_DIR}"
+    else
+      log_die "Vault folder not found: ${OBSIDIAN_VAULT_DIR} (it must exist before this script runs)."
+    fi
+  fi
   [ -w "${OBSIDIAN_VAULT_DIR}" ] || log_die "Vault folder is not writable: ${OBSIDIAN_VAULT_DIR}"
   OBSIDIAN_VAULT_DIR="$(readlink -f "${OBSIDIAN_VAULT_DIR}")"   # Flatpak needs the real path
 
@@ -472,11 +888,14 @@ preflight() {
   done
 
   DESKTOP="$(get_value get_desktop_env unknown)"
-  RAM_PROFILE="$(get_value get_ram_profile unknown)"
   GPU_TIER="$(get_value get_gpu_tier unknown)"
-  # Old/weak iGPUs run Chromium more reliably (and with less RAM) on software rendering.
-  OBSIDIAN_DISABLE_GPU=0; [ "${GPU_TIER}" = "low" ] && OBSIDIAN_DISABLE_GPU=1
-  log_info "desktop=${DESKTOP} ram_profile=${RAM_PROFILE} gpu_tier=${GPU_TIER} disable_gpu=${OBSIDIAN_DISABLE_GPU}"
+  # Old/weak iGPUs run Chromium more reliably on software rendering. Force one value for all
+  # machines with OBSIDIAN_GPU_MODE=0|1 if you want literally identical flags everywhere.
+  case "${OBSIDIAN_GPU_MODE}" in
+    0|1) OBSIDIAN_DISABLE_GPU="${OBSIDIAN_GPU_MODE}" ;;
+    *)   OBSIDIAN_DISABLE_GPU=0; [ "${GPU_TIER}" = "low" ] && OBSIDIAN_DISABLE_GPU=1 ;;
+  esac
+  log_info "desktop=${DESKTOP} gpu_tier=${GPU_TIER} disable_gpu=${OBSIDIAN_DISABLE_GPU}"
   case "${DESKTOP}" in
     kde*|plasma*|lxqt*|cosmic*|hyprland*) ;;
     gnome*) log_warn "GNOME has no tray by default: install the AppIndicator/KStatusNotifierItem extension." ;;
@@ -656,6 +1075,11 @@ configure_vault() {
   r="$(json_apply "${obs}/app.json" defaults '{"showLineNumber":true,"readableLineLength":false,"strictLineBreaks":false}')"; log_info "app.json (defaults): ${r}"
   r="$(json_apply "${obs}/appearance.json" defaults '{"theme":"obsidian","baseFontSizeAction":true,"textFontFamily":"NotoSans Nerd Font","monospaceFontFamily":"NotoMono Nerd Font Mono","baseFontSize":14,"showRibbon":true}')"
   log_info "appearance.json: ${r}"
+  # Daily notes live in "Daily Notes" (the folder your Templater folder-template targets).
+  if array_contains daily-notes "${OBSIDIAN_CORE_PLUGINS_ENABLED[@]}"; then
+    r="$(json_apply "${obs}/daily-notes.json" defaults '{"folder":"Daily Notes","format":"YYYY-MM-DD","template":"","autorun":false}')"
+    log_info "daily-notes.json: ${r}"
+  fi
 }
 
 # fetch_plugin <id>: download the release files, verify, scan, install if changed.
@@ -743,30 +1167,29 @@ configure_plugin_settings() {
 
 configure_autostart() {
   log_header "Tray autostart"
-  local want=false
-  case "${OBSIDIAN_AUTOSTART}" in
-    yes) want=true ;;
-    no)  want=false ;;
-    *)   [ "${RAM_PROFILE}" != "low" ] && want=true ;;
-  esac
+  local want=false exec_line icon
+  [ "${OBSIDIAN_AUTOSTART}" = "yes" ] && want=true
   array_contains tray "${OBSIDIAN_PLUGINS_ENABLED[@]}" || want=false   # no tray plugin = a window would pop up
-  local exec_line="flatpak run ${OBSIDIAN_FLATPAK_ID}"
-  [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && exec_line="\"${OBSIDIAN_APPIMAGE_ACTUAL}\""
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ]; then
+    exec_line="\"${OBSIDIAN_APPIMAGE_ACTUAL}\""; icon="obsidian"
+  else
+    exec_line="flatpak run ${OBSIDIAN_FLATPAK_ID}"; icon="${OBSIDIAN_FLATPAK_ID}"
+  fi
   if [ "${want}" = true ]; then
     # X-KDE-autostart-after=panel waits for Plasma's panel so the tray exists. The Tray
-    # plugin's "hide on launch" then keeps the window hidden.
+    # plugin's "hide on launch" then keeps the window hidden. Same on every machine.
     write_if_changed "${AUTOSTART_FILE}" 644 <<EOF
 [Desktop Entry]
 Type=Application
 Name=Obsidian (tray)
 Exec=${exec_line}
-Icon=obsidian
+Icon=${icon}
 X-KDE-autostart-after=panel
 X-GNOME-Autostart-Delay=5
 StartupNotify=false
 EOF
   else
-    rm -f -- "${AUTOSTART_FILE}"; log_info "Autostart disabled (setting=${OBSIDIAN_AUTOSTART}, ram=${RAM_PROFILE})."
+    rm -f -- "${AUTOSTART_FILE}"; log_info "Autostart disabled (OBSIDIAN_AUTOSTART=${OBSIDIAN_AUTOSTART})."
   fi
 }
 
@@ -856,6 +1279,130 @@ EOF
   systemctl --user enable --now obsidian-plugin-update.timer || log_warn "Could not enable the timer; run: systemctl --user enable --now obsidian-plugin-update.timer"
 }
 
+# Small commands in ~/.local/bin plus KDE launchers that carry global shortcuts. The Tray
+# plugin's own global hotkeys do not work on Wayland; these go through obsidian:// URIs instead.
+configure_helper_commands() {
+  log_header "Helper commands and shortcuts"
+  local bin="${HOME_DIR}/.local/bin" vault_enc icon
+  vault_enc="$(python3 -c 'import sys, urllib.parse as u; print(u.quote(sys.argv[1], safe=""))' "$(basename "${OBSIDIAN_VAULT_DIR}")")"
+  icon="${OBSIDIAN_FLATPAK_ID}"; [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && icon="obsidian"
+  install -d -m 755 "${bin}"
+
+  write_if_changed "${bin}/obsidian-quick-note" 755 <<EOF
+#!/bin/sh
+# Creates Quick Notes/<timestamp> in the vault and opens it (written by obsidian.sh)
+exec xdg-open "obsidian://new?vault=${vault_enc}&file=Quick%20Notes%2F\$(date +%Y-%m-%d_%H-%M-%S)"
+EOF
+  write_if_changed "${bin}/obsidian-show" 755 <<EOF
+#!/bin/sh
+# Brings the vault window to the front (written by obsidian.sh)
+exec xdg-open "obsidian://open?vault=${vault_enc}"
+EOF
+  if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
+    write_if_changed "${bin}/obsidian-net" 755 <<EOF
+#!/bin/sh
+# Toggle the network of the Obsidian Flatpak (written by obsidian.sh)
+APP="${OBSIDIAN_FLATPAK_ID}"
+case "\${1:-status}" in
+  on)     flatpak override --user --share=network "\$APP" && echo "Network ON (restart Obsidian). Turn it off again: obsidian-net off" ;;
+  off)    flatpak override --user --unshare=network "\$APP" && echo "Network OFF (restart Obsidian)." ;;
+  status) flatpak override --user --show "\$APP" | grep -E '^shared=' || echo "no network override (network is ON by default)" ;;
+  *)      echo "usage: obsidian-net on|off|status" >&2; exit 2 ;;
+esac
+EOF
+  fi
+
+  case "${DESKTOP}" in
+    kde*|plasma*)
+      local apps="${HOME_DIR}/.local/share/applications"
+      write_if_changed "${apps}/obsidian-quick-note.desktop" 644 <<EOF
+[Desktop Entry]
+Type=Application
+Name=Obsidian Quick Note
+Comment=Create a timestamped note in Quick Notes
+Exec=${bin}/obsidian-quick-note
+Icon=${icon}
+Terminal=false
+Categories=Office;
+X-KDE-Shortcuts=${OBSIDIAN_SHORTCUT_QUICK_NOTE}
+EOF
+      write_if_changed "${apps}/obsidian-show.desktop" 644 <<EOF
+[Desktop Entry]
+Type=Application
+Name=Obsidian Show Window
+Comment=Bring the Obsidian window to the front
+Exec=${bin}/obsidian-show
+Icon=${icon}
+Terminal=false
+Categories=Office;
+X-KDE-Shortcuts=${OBSIDIAN_SHORTCUT_SHOW}
+EOF
+      log_info "Shortcuts ${OBSIDIAN_SHORTCUT_QUICK_NOTE} (quick note) and ${OBSIDIAN_SHORTCUT_SHOW} (show) appear after your next login; check System Settings > Shortcuts."
+      ;;
+    *) log_info "Not KDE: wrappers installed, no global shortcuts created." ;;
+  esac
+}
+
+# Syncthing is not a backup (deletions and corruption sync too). A weekly local archive of the
+# notes, newest N kept, is the cheap safety net; point restic/borg at the folder for off-site copies.
+backup_vault_notes() {
+  [ -d "${OBSIDIAN_VAULT_DIR}" ] || log_die "Vault folder not found: ${OBSIDIAN_VAULT_DIR}"
+  local dir="${SCRIPT_DATA_BACKUPS}/obsidian_vault" parent base archive
+  parent="$(dirname "${OBSIDIAN_VAULT_DIR}")"; base="$(basename "${OBSIDIAN_VAULT_DIR}")"
+  install -d -m 700 "${dir}"
+  local excludes=(--exclude="${base}/.trash" --exclude="${base}/.obsidian/cache")
+  if command -v zstd >/dev/null 2>&1; then
+    archive="${dir}/vault_${FILENAME_TIMESTAMP}.tar.zst"
+    tar -C "${parent}" "${excludes[@]}" -cf - "${base}" | zstd -q -T0 -o "${archive}"
+  else
+    archive="${dir}/vault_${FILENAME_TIMESTAMP}.tar.gz"
+    tar -C "${parent}" "${excludes[@]}" -czf "${archive}" "${base}"
+  fi
+  chmod 600 "${archive}"
+  tar -tf "${archive}" >/dev/null 2>&1 || log_die "Backup archive failed its listing test: ${archive}"
+  # Prune: keep the newest N archives.
+  ls -1t "${dir}"/vault_*.tar.* 2>/dev/null | tail -n +$((OBSIDIAN_VAULT_BACKUP_KEEP + 1)) | xargs -r rm -f --
+  log_success "Vault backup: ${archive} (keeping ${OBSIDIAN_VAULT_BACKUP_KEEP})"
+}
+
+configure_vault_backup_timer() {
+  log_header "Vault backup timer (systemd --user)"
+  write_if_changed "${SYSTEMD_USER_DIR}/obsidian-vault-backup.service" 644 <<EOF
+[Unit]
+Description=Archive the Obsidian vault (local safety copy)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash ${OBSIDIAN_SCRIPT_PATH} --backup-vault-notes --real-user ${REAL_USER} --vault-dir ${OBSIDIAN_VAULT_DIR}
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=${SCRIPT_DATA}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+EOF
+  write_if_changed "${SYSTEMD_USER_DIR}/obsidian-vault-backup.timer" 644 <<EOF
+[Unit]
+Description=Weekly Obsidian vault archive
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=2h
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload || log_warn "systemctl --user not available (no user session?)."
+  systemctl --user enable --now obsidian-vault-backup.timer || log_warn "Could not enable the vault backup timer."
+}
+
 ##################################################################################
 # Audit and config-only backup (read-only / no installs)
 ##################################################################################
@@ -903,6 +1450,36 @@ backup_vault_config() {
 v_ok()   { VERIFY_PASS=$((VERIFY_PASS + 1)); log_success "PASS  $*"; }
 v_warn() { VERIFY_WARN=$((VERIFY_WARN + 1)); log_warn    "WARN  $*"; }
 v_fail() { VERIFY_FAIL=$((VERIFY_FAIL + 1)); log_error   "FAIL  $*"; }
+
+verify_extras() {
+  local f n line
+  # .stignore has every managed line
+  for line in "${STIGNORE_LINES[@]}"; do
+    grep -qxF -- "${line}" "${OBSIDIAN_VAULT_DIR}/.stignore" 2>/dev/null || { v_fail ".stignore is missing: ${line}"; break; }
+  done
+  [ -f "${OBSIDIAN_VAULT_DIR}/.stignore" ] && v_ok ".stignore present" || v_fail ".stignore missing"
+
+  for f in obsidian-quick-note obsidian-show; do
+    [ -x "${HOME_DIR}/.local/bin/${f}" ] && v_ok "${f} installed" || v_fail "${f} missing"
+  done
+  systemctl --user is-enabled obsidian-vault-backup.timer >/dev/null 2>&1 && v_ok "vault backup timer enabled" || v_warn "vault backup timer not enabled"
+  [ -f "${OBSIDIAN_VAULT_DIR}/.obsidian/daily-notes.json" ] && v_ok "daily-notes.json present" || v_warn "daily-notes.json missing"
+
+  # Leftovers of earlier conflicts
+  n="$(find "${OBSIDIAN_VAULT_DIR}" -name '*.sync-conflict-*' -not -path '*/.trash/*' 2>/dev/null | wc -l)"
+  [ "${n}" -eq 0 ] && v_ok "no Syncthing conflict files" || v_warn "${n} Syncthing conflict file(s) in the vault (find '${OBSIDIAN_VAULT_DIR}' -name '*.sync-conflict-*')"
+
+  if [ "${OBSIDIAN_SYNCTHING_MODE}" != "off" ]; then
+    local kind msg
+    while IFS='|' read -r kind msg; do
+      case "${kind}" in
+        PASS) v_ok "${msg}" ;;
+        WARN) v_warn "${msg}" ;;
+        FAIL) v_fail "${msg}" ;;
+      esac
+    done < <(syncthing_py status 2>/dev/null || true)
+  fi
+}
 
 verify_appimage_method() {
   local app tmp meta digest
@@ -973,7 +1550,11 @@ for ft in json.load(open(sys.argv[1])).get("folder_templates", []): print(ft.get
   if grep -qF "\"${OBSIDIAN_VAULT_DIR}\"" "${APP_CONFIG_DIR}/obsidian.json" 2>/dev/null || grep -qF "${OBSIDIAN_VAULT_DIR}" "${APP_CONFIG_DIR}/obsidian.json" 2>/dev/null; then
     v_ok "vault registered in obsidian.json"; else v_fail "vault not registered in obsidian.json"; fi
 
-  [ -e "${AUTOSTART_FILE}" ] && v_ok "autostart entry present" || v_warn "no autostart entry (expected on low-RAM machines or with autostart=no)"
+  if [ "${OBSIDIAN_AUTOSTART}" = "yes" ]; then
+    [ -e "${AUTOSTART_FILE}" ] && v_ok "autostart entry present" || v_fail "autostart entry missing"
+  else
+    [ ! -e "${AUTOSTART_FILE}" ] && v_ok "autostart disabled as configured" || v_warn "autostart entry exists although OBSIDIAN_AUTOSTART=no"
+  fi
   local scheme_handler md_handler
   scheme_handler="$(xdg-mime query default x-scheme-handler/obsidian 2>/dev/null || true)"
   md_handler="$(xdg-mime query default text/markdown 2>/dev/null || true)"
@@ -984,6 +1565,7 @@ for ft in json.load(open(sys.argv[1])).get("folder_templates", []): print(ft.get
     ls "${OBSIDIAN_APPIMAGES_DIR}"/[Oo]bsidian*.AppImage >/dev/null 2>&1 && v_warn "an Obsidian AppImage is still present" || v_ok "no leftover AppImage"
   fi
 
+  verify_extras
   log_info "Verification: ${VERIFY_PASS} passed, ${VERIFY_WARN} warnings, ${VERIFY_FAIL} failed."
   [ "${VERIFY_FAIL}" -eq 0 ]
 }
@@ -996,8 +1578,12 @@ case "${RUN_MODE}" in
     audit_vault ;;
   backup-vault)
     backup_vault_config ;;
+  backup-notes)
+    backup_vault_notes ;;
   verify)
     preflight; verify_setup ;;
+  syncthing-finalize)
+    preflight; syncthing_finalize ;;
   update-plugins)
     require_fedora
     [ -d "${OBSIDIAN_VAULT_DIR}/.obsidian" ] || log_die "No .obsidian folder in ${OBSIDIAN_VAULT_DIR}"
@@ -1015,8 +1601,8 @@ case "${RUN_MODE}" in
     detect_existing_installs
     stop_obsidian
     backup_everything
+    write_stignore                 # must exist BEFORE the folder joins Syncthing
     reset_old_installs
-    reset_vault_config
     if [ "${OBSIDIAN_INSTALL_METHOD}" = "flatpak" ]; then
       install_flatpak_app
       apply_sandbox
@@ -1025,19 +1611,28 @@ case "${RUN_MODE}" in
       configure_wayland_env
     fi
     configure_app_registry
+    # A secondary machine first receives the vault, so the steps below only converge.
+    if [ "${ST_ROLE}" = "secondary" ]; then syncthing_apply; fi
+    reset_vault_config
     configure_vault
     install_plugins
     configure_plugin_settings
+    # The primary configures the vault first, then shares it.
+    if [ "${ST_ROLE}" != "secondary" ]; then syncthing_apply; fi
     configure_autostart
     configure_mime
     configure_bleachbit
+    configure_helper_commands
     configure_update_timer
+    configure_vault_backup_timer
     verify_setup || log_warn "Verification reported failures; see above."
     log_header "Next steps"
     log_info "1) Launch Obsidian once. Click 'Turn on community plugins' (this switch is stored per device, not in the vault)."
-    log_info "2) Syncthing: follow the ordered steps in the Notes at the bottom of this script (create .stignore BEFORE adding the folder)."
-    log_info "3) Log file: ${LOG_FILE}; backup: ${OBSIDIAN_CURRENT_BACKUP_DIR} (delete it once you are happy; it may contain old plugin credentials)."
-    [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && log_info "4) Log out and in once so the Wayland environment.d drop-in applies."
+    [ "${ST_ROLE}" = "primary" ] && log_info "2) Run this script on your other machines. When Syncthing shows everything Up to Date: bash ${OBSIDIAN_SCRIPT_PATH} --syncthing-finalize"
+    log_info "3) Android is manual: see the Notes at the bottom of this script."
+    log_info "4) Log file: ${LOG_FILE}; backup: ${OBSIDIAN_CURRENT_BACKUP_DIR} (delete it once you are happy; it may contain old plugin credentials)."
+    [ "${OBSIDIAN_INSTALL_METHOD}" = "appimage" ] && log_info "5) Log out and in once so the Wayland environment.d drop-in applies."
+    log_info "6) Log out and in once more so the KDE shortcuts and the tray autostart take effect."
     ;;
 esac
 
@@ -1079,6 +1674,11 @@ esac
 #   (your settings) is kept; plugin code (main.js etc.) is replaced when a release differs.
 # * Not managed on purpose: hotkeys.json, bookmarks, workspace files, themes, snippets,
 #   daily-notes.json, your notes. The script never edits notes.
+# * Added usability pieces: obsidian-quick-note / obsidian-show / obsidian-net in ~/.local/bin,
+#   two KDE launchers with global shortcuts (they replace the Tray plugin's hotkeys, which do not
+#   work on Wayland), a weekly local archive of the notes (newest 8 kept), daily-notes.json defaults,
+#   and a conflict-file check in --verify-setup. Ideas not done: a Reminder plugin for desktop
+#   notifications of tasks (registered as obsidian-reminder-plugin), restic/borg for off-site backups.
 # * Tray plugin: dragonwocky/obsidian-tray has had no release for ~4 years. It works today.
 #   Maintained forks exist (BigHoss/obsidian-tray-extended with obsidian:// URI toggles that
 #   suit Wayland; gabrielbacha/run-in-background with Linux startup support). Their settings
@@ -1101,42 +1701,35 @@ esac
 #   cannot register a host command.
 # * Getter paths: the getters are called from GETTER_DIR ("linux/commong").
 #
-# Syncthing guidance (Syncthing itself is set up elsewhere):
-#   Order of operations (do not skip the first two steps):
-#     1. Take a full copy of the vault OUTSIDE the synced folder (cp -a), then run this script on
-#        ONE primary desktop and open Obsidian once.
-#     2. In the vault root create .stignore (it never syncs, so repeat it on every device) with the
-#        patterns below BEFORE adding the folder to Syncthing. Ignore patterns inline, not via
-#        "#include": a missing include file stops the folder on a device where it has not arrived yet.
-#     3. Add the folder on the primary, share it. On each other device create the target folder and
-#        its .stignore FIRST, then accept the share into that existing folder (Syncthing starts
-#        scanning immediately; the Ignore Patterns tab only exists after the folder is created).
-#     4. Set new devices to Receive Only until the first sync shows Up to Date, then switch to
-#        Send & Receive. Never merge two diverged copies of a vault: move the old copy aside.
-#     5. Only then run this script on the other Linux machines (it converges: identical files are not
-#        rewritten). On macOS install Obsidian manually; plugin files arrive through the sync.
+# Syncthing automation (what the script does, and the part it cannot do):
+#   * It talks only to THIS machine's Syncthing (REST API, key read from config.xml). Device
+#     pairing between your machines must already exist (Syncthing > Add Remote Device).
+#   * Primary = the first machine to run the script. Its folder is created Send Only so that
+#     nothing from the other devices can overwrite it, and it keeps that type until
+#     --syncthing-finalize confirms every connected device is 100% in sync.
+#   * Secondary = a later machine; it is recognised because the primary's offer is pending.
+#     It joins as Receive Only into the existing vault folder, waits for the sync, lists what
+#     differs, and reverts to the primary's version. Items inside .obsidian/ are reverted
+#     automatically (old plugin folders, old config). Anything else needs you to type REVERT,
+#     so a note that exists only on that machine is never lost silently: copy it into the
+#     primary's vault first. Afterwards the secondary becomes Send & Receive by itself.
+#   * Never merge two diverged copies. Take a cp -a of every vault before the first run.
+#   * The primary needs the secondary device to be known and connected; accept nothing in the
+#     web UI by hand, the script accepts the offer through the API.
+#   * Android (manual): install Syncthing-Fork and Obsidian; add the folder as Receive Only
+#     (then Send & Receive once Up to Date) with "Ignore Permissions" on. Open the vault once,
+#     set Settings > Files and links > Override config folder to ".obsidian-mobile", restart,
+#     and install Tasks/Templater/Calendar in the app. The desktops ignore .obsidian-mobile.
+#     If your file manager can create hidden files, put ".obsidian" and ".obsidian-mobile" in the
+#     phone's .stignore so configs are never exchanged with the phone.
+#   * macOS (manual): install Obsidian yourself; plugin files arrive through the sync.
+#   * Troubleshooting: Syncthing UI > folder > "Locally Changed Items" shows what a Receive Only
+#     device would revert; a conflict copy of a .json file in .obsidian can simply be deleted.
 #
-#   .stignore for Linux and macOS (same shared .obsidian):
-#         // per-device UI state
-#         .obsidian/workspace.json
-#         .obsidian/workspace-mobile.json
-#         .obsidian/workspaces.json
-#         .obsidian/cache
-#         // Android keeps its own config folder (see below)
-#         .obsidian-mobile
-#         .trash
-#         (?d).DS_Store
-#
-#   Android (Syncthing-Fork + Obsidian mobile): give the phone its OWN config folder so desktop and
-#   phone settings never overwrite each other. Right after opening the vault the first time, set
-#   Settings > Files and links > Override config folder to ".obsidian-mobile" and restart Obsidian,
-#   then install Tasks/Templater/Calendar in-app (the Tray plugin is desktop-only). Enable
-#   "Ignore Permissions" on the Android folder. If you can pre-create .stignore on the phone, also
-#   put ".obsidian" and ".obsidian-mobile" in it so configs are never exchanged with the phone.
-#
-#   General: Staggered or Trash Can versioning on the desktops (sync is not backup); wait for
-#   "Up to Date" before editing the same note on another device; search the vault for
-#   "sync-conflict" now and then. A conflict copy of a .json file in .obsidian can simply be deleted.
+# Identical setup on every machine: the vault configuration, plugin set, autostart entry,
+# helper commands, shortcuts and timers are generated from the same variables, and the vault's
+# own config is shared by Syncthing. The only machine-dependent value is the Chromium GPU flag
+# (OBSIDIAN_GPU_MODE=auto); set it to 0 or 1 to make that identical too.
 #
 ##################################################################################
 # Useful Links
@@ -1173,6 +1766,11 @@ esac
 #   OBSIDIAN_USE_WAYLAND=0 to fall back to XWayland.
 # Plugin not loading after a restore: Settings -> Community plugins -> "Turn on community plugins".
 # Plugin says it needs a newer Obsidian: the Flathub build can lag a few days behind upstream.
+# Syncthing step did not run: is Syncthing running as your user? config.xml is expected in
+#   ~/.local/state/syncthing/ or ~/.config/syncthing/ (or set OBSIDIAN_SYNCTHING_CONFIG).
+# Finish the primary later:             bash "${COMMON_DIR}/obsidian.sh" --syncthing-finalize
+# Shortcuts missing after login:        System Settings > Keyboard > Shortcuts > search "Obsidian"
+# Manual network toggle (Flatpak):      obsidian-net on | off | status
 # Update plugins now:                   bash "${COMMON_DIR}/obsidian.sh" --update-plugins
 # Timer state/logs:                     systemctl --user list-timers obsidian-plugin-update.timer
 #                                       journalctl --user -u obsidian-plugin-update.service -e
