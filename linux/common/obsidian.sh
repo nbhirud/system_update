@@ -420,9 +420,114 @@ fi
 #   If that file does not exist in the vault, fix the name (a doubled .md is a common typo).
 # * Files are rewritten only when their content changes, so running this on several machines
 #   that share one synced vault causes no sync churn.
-# * Not included on purpose, to keep this simple: AppImage/Gear Lever support, Syncthing
-#   automation, plugin-update timers, note backups, shortcuts, BleachBit. The previous full
-#   version is saved as obsidian_full_backup.sh if you ever want any of them.
+# * Everything that was left out to keep this simple is listed under "Ideas left out" below.
+#   The previous full version is saved as obsidian_full_backup.sh and contains working code for
+#   most of them.
+#
+# Ideas left out (kept here so they are not lost; most are implemented in obsidian_full_backup.sh)
+#
+#   Install methods
+#   - AppImage + Gear Lever instead of Flatpak (needed only for plugins that launch host programs):
+#       download the asset "Obsidian-<ver>.AppImage" from obsidianmd/obsidian-releases, refuse to
+#       install without the SHA-256 GitHub publishes (asset "digest" field), run the ClamAV scan,
+#       check it is an ELF file, install it under ONE stable name (Obsidian.AppImage) so launchers,
+#       MIME and firewall rules survive updates, and install libfuse2 (dnf: fuse-libs).
+#       Gear Lever CLI (check "--help" first, flags differ between versions):
+#         flatpak run it.mijorus.gearlever --integrate <file>
+#         flatpak run it.mijorus.gearlever --list-installed --json     (find the path it moved the file to)
+#         flatpak run it.mijorus.gearlever --set-update-source <file> --manager GithubUpdater \
+#              repo=obsidianmd/obsidian-releases repo_filename='Obsidian-*.AppImage' allow_prereleases=0
+#       Native Wayland for the AppImage: ~/.config/environment.d/obsidian-wayland.conf with
+#       ELECTRON_OZONE_PLATFORM_HINT=auto (affects every Electron app; needs a re-login).
+#   - Removing other install types before installing: "sudo dnf remove obsidian" (rpm),
+#     "sudo snap remove --purge obsidian" (snap).
+#   - Flatpak scope: use "sudo flatpak install --system" when Flathub is a system remote, else a user remote.
+#
+#   Updates and safety nets (systemd user timers, preferred over cron)
+#   - Weekly plugin update: a timer running this script again (a --update-plugins mode that only
+#     runs fetch_plugin). Sandbox the service: NoNewPrivileges, PrivateTmp, PrivateDevices,
+#     ProtectSystem=strict, ProtectHome=read-only, ReadWritePaths=<vault>/.obsidian + SCRIPT_DATA,
+#     RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6. OnCalendar=weekly, Persistent=true,
+#     RandomizedDelaySec=1h. Optional ntfy push on success/failure: curl -d "<text>" <topic URL>.
+#   - Weekly local archive of the notes (Syncthing is not a backup): tar the vault, excluding
+#     .trash and .obsidian/cache, compress with zstd (fallback gzip), chmod 600, test it with
+#     "tar -tf", keep the newest 8. Point restic/borg at that folder for encrypted off-site copies.
+#   - A "--backup-vault-config" mode (tar.gz of only .obsidian) and an "--audit-vault" mode that
+#     prints the core plugins enabled and every plugin folder with version/author (read-only).
+#
+#   Syncthing automation (local REST API; key from ~/.local/state/syncthing/config.xml or
+#   ~/.config/syncthing/config.xml, header X-API-Key; needs Syncthing 1.13+ for pending folders)
+#   - Detect role: GET /rest/cluster/pending/folders has an offer with label "Obsidian" = secondary;
+#     no offer and no folder for the vault path = primary; folder exists = already configured.
+#   - Primary: PUT /rest/config/folders/<id> as type "sendonly" (template from
+#     /rest/config/defaults/folder), staggered versioning 30 days, shared with chosen devices.
+#   - Secondary: add the folder as "receiveonly" into the existing path, poll /rest/db/status until
+#     state is idle, devices connected, nothing needed, three quiet polls in a row. Then list
+#     GET /rest/db/localchanged. Items under .obsidian/ are reverted automatically; anything else
+#     needs the user to type REVERT (never silently), then POST /rest/db/revert and switch the
+#     folder to "sendreceive".
+#   - Finalize on the primary: when every connected device shows completion 100
+#     (/rest/db/completion), switch "sendonly" to "sendreceive".
+#   - Status in verification: folder type, state, per-device completion, count of
+#     *.sync-conflict-* files in the vault.
+#   - Create the folder on a fresh machine before accepting the share, and write .stignore first.
+#
+#   Vault settings (written with the merge helper so your own values stay)
+#   - Portable links: app.json "useMarkdownLinks": true and "newLinkFormat": "relative"
+#     (notes stay readable in Joplin and others; wikilinks stay Obsidian-only).
+#   - app.json "alwaysUpdateLinks": true, "trashOption": "local".
+#   - appearance.json defaults: theme "obsidian", baseFontSize 14, fonts "NotoSans Nerd Font" and
+#     "NotoMono Nerd Font Mono" (host fonts are visible inside the Flatpak).
+#   - daily-notes.json defaults: folder "Daily Notes", format "YYYY-MM-DD" (matches the Templater
+#     folder template).
+#   - obsidian.json "updateDisabled": true (undocumented key from memory, harmless if ignored; also
+#     switch automatic updates off in Settings > About).
+#   - Templater: force "enable_system_commands": false.
+#
+#   Plugins
+#   - Pin a plugin to a release tag with /releases/tags/<tag> (try "v"+tag too). Refuse an unpinned
+#     latest tag that looks like alpha/beta/rc. Calendar is stable at 1.5.10.
+#   - An exported GH_TOKEN (Authorization: Bearer) lifts GitHub's 60 requests/hour limit.
+#   - Registry entries ready to enable: dataview (blacksmithgu/obsidian-dataview), kanban
+#     (mgmeyers/obsidian-kanban; continued at community-archive/obsidian-kanban), excalidraw
+#     (zsviczian/obsidian-excalidraw-plugin), linter (platers/obsidian-linter), calendar
+#     (liamcain/obsidian-calendar-plugin), reminder (uphy/obsidian-reminder, id obsidian-reminder-plugin,
+#     desktop notifications for tasks), obsidian-tracker (pyrochlore/obsidian-tracker, streaks and
+#     charts), heatmap-calendar (richardsl/heatmap-calendar-obsidian, needs Dataview), quickadd
+#     (chhoumann/quickadd). The manifest id check protects against a wrong repo.
+#   - Habits without Super Productivity: Tasks recurrence ("every day") for recurring todos; add
+#     tracker or heatmap-calendar for streaks. Super Productivity stays better for timers/Pomodoro.
+#   - Tray alternatives: BigHoss/obsidian-tray-extended (obsidian:// URIs that suit Wayland) and
+#     gabrielbacha/run-in-background (Linux startup support). Their settings were not verified.
+#
+#   Desktop integration
+#   - Small commands in ~/.local/bin: obsidian-quick-note (xdg-open
+#     "obsidian://new?vault=<URL-encoded name>&file=Quick%20Notes%2F$(date +%Y-%m-%d_%H-%M-%S)"),
+#     obsidian-show (obsidian://open?vault=...), obsidian-net on|off|status (flatpak override
+#     --share=network / --unshare=network).
+#   - KDE global shortcuts through launchers with "X-KDE-Shortcuts=Meta+Alt+N" in
+#     ~/.local/share/applications/*.desktop (appear after a re-login). They replace the Tray
+#     plugin's hotkeys, which do not work on Wayland.
+#   - BleachBit custom cleaner (~/.config/bleachbit/cleaners/obsidian_flatpak.xml, CleanerML,
+#     walk.all deletes) for ~/.var/app/md.obsidian.Obsidian/cache and config/obsidian/{Cache,
+#     "Code Cache",GPUCache,DawnGraphiteCache,DawnWebGPUCache}. Never include the config folder itself.
+#   - Hardware tuning: get_gpu_tier "low" -> flatpak override --env=OBSIDIAN_DISABLE_GPU=1; a
+#     variable to switch native Wayland (OBSIDIAN_USE_WAYLAND) off; autostart skipped on low-RAM
+#     machines was removed on purpose (identical setup everywhere).
+#   - Desktop check: tray needs a StatusNotifier host (KDE has one; GNOME needs an AppIndicator extension).
+#   - Optional "--dry-run" that only prints what would change.
+#
+#   Security ideas from your list that apply here
+#   - OpenSnitch rule bound to the Flatpak process path if the network is ever turned on.
+#   - Flatseal review of the overrides; D-Bus talk-names kept to StatusNotifierWatcher only.
+#
+#   What Obsidian connects to (its policy says it collects no telemetry; there is no telemetry
+#   switch): releases.obsidian.md (update check), api.obsidian.md (licence), github.com and
+#   raw.githubusercontent.com (plugin/theme lists, deprecation list), Chromium spellcheck
+#   dictionaries, and whatever a plugin calls. Network off in the sandbox stops all of it.
+#
+#   Maybe later
+#   - restic/borg off-site backups, a Reminder plugin for notifications, KDE Connect hand-off.
 #
 # Syncthing (done by hand in its web UI; the script only writes .stignore):
 #   1. Copy the whole vault somewhere outside the synced folder first (cp -a).
