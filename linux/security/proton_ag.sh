@@ -2,49 +2,70 @@
 ##################################################################################
 # Overview and Usage
 ##################################################################################
-#  proton_ag.sh -- install, update and verify Proton desktop apps on Fedora.
+#  proton_ag.sh -- install, update and configure every Proton tool that exists for
+#  a Linux PC, on Fedora.  Intended location: <code base>/linux/security/proton_ag.sh
 #
 #  Tools (pick any combination):
-#    vpn            Proton VPN GUI + CLI  (official dnf repository; dnf keeps it updated)
-#    mail           Proton Mail desktop   (RPM from Proton's version.json manifest)
-#    pass           Proton Pass           (manifest RPM)
-#    authenticator  Proton Authenticator  (manifest RPM)
-#    meet           Proton Meet           (manifest RPM)
-#    lumo           Lumo Desktop (AI)     (manifest RPM)
-#    bridge         Proton Mail Bridge    (IMAP/SMTP for Thunderbird; GPG-signed RPM)
+#    vpn            Proton VPN GUI + CLI   (official dnf repository; dnf keeps it updated)
+#    mail           Proton Mail desktop    (includes Proton Calendar; GPG-signed RPM)
+#    pass           Proton Pass desktop    (RPM from Proton's version.json manifest)
+#    authenticator  Proton Authenticator   (RPM, manifest)
+#    meet           Proton Meet            (RPM, manifest)
+#    lumo           Lumo Desktop (AI)      (RPM, manifest)
+#    drive          Proton Drive CLI       (single binary, SHA-512 from manifest)
+#    passcli        Proton Pass CLI        (single binary, SHA-256 from manifest)
+#    bridge         Proton Mail Bridge     (IMAP/SMTP for Thunderbird; GPG-signed RPM)
+#  Not available from Proton for Linux (nothing to install): a Drive desktop app,
+#  Proton Wallet, a stand-alone Calendar app (Calendar lives inside the Mail app).
 #
-#  Presets (--setup-type):
-#    light  (default, alias: minimal)  = vpn + mail
-#    full                              = vpn mail pass authenticator meet lumo
-#    none                              = start from an empty selection
-#    Bridge is never part of a preset (needs a paid Proton plan and is only useful
-#    with a third-party mail client); add it with --bridge or --all.
+#  Presets (--setup-type).  The tool lists are plain variables near the top of this
+#  file (LIGHT_TOOLS, FULL_TOOLS) and can be replaced per run:
+#    light  (default, alias minimal)  LIGHT_TOOLS   --light-tools a,b
+#    full                             FULL_TOOLS    --full-tools a,b
+#    none                             empty start (then add tools with flags)
 #
 #  How selection works
-#    * Tool flags (--vpn --mail --pass --authenticator --meet --lumo --bridge),
-#      --tools a,b,c and --all ADD to the preset.
-#    * If no --setup-type is given, tool flags are the whole selection
-#      ("--lumo" alone installs only Lumo).
-#    * --except a,b removes tools from whatever was selected.
-#    * In --update / --status mode with no selection at all, every tool is a
-#      candidate and only the ones that are already installed are touched.
+#    --setup-type light --meet   -> the light tools PLUS meet
+#    --mail                      -> ONLY mail (no --setup-type given)
+#    --setup-type none --mail    -> ONLY mail, even when a calling script always
+#                                   passes --setup-type
+#    --all                       -> every tool, including bridge
+#    --except a,b                -> remove tools from whatever was selected
+#    --update                    -> look at EVERY tool, update only those that are
+#                                   installed.  --setup-type is ignored in update
+#                                   mode; tool flags / --except narrow it down
+#                                   (--update --mail updates only mail, if installed).
 #
 #  Modes
 #    (default)       install the selection; tools already at the latest version
 #                    are skipped without downloading anything.
-#    --update        check and update ONLY tools that are already installed.
+#    --update        update only what is installed.
 #    --status        read-only table: installed version vs latest available.
 #    --verify-setup  run only the verification checks (no changes at all).
+#    --vpn-config    only apply the Proton VPN settings below (no installs).
+#    --diagnose      time every external step (DNS, HTTPS, getters, rpm, gpg, dnf
+#                    lock, sudo) so a "stuck" run can be pinned down in seconds.
 #    --force         reinstall even when the installed version is current.
+#
+#  Proton VPN settings written automatically (when settings.json already exists,
+#  i.e. after the app has been started once, and the GUI is not running):
+#    --nextdns-ips A,B         Custom DNS = these IPv4 addresses, NetShield off
+#    --vpn-tray-servers a,b,c  server names for the tray's right-click menu
+#    telemetry and crash reports are switched off (VPN_DISABLE_TELEMETRY=1)
 #
 #  Exit status: 0 = everything requested succeeded, 1 = at least one failure,
 #  2 = usage / environment problem before anything was attempted.
 #
-#  ---- Sample call (a): all options -------------------------------------------
-#    PROTON_SCRIPT="$SYSUPDATE_CODE_BASE_DIR/linux/fedora/proton_ag.sh"
+#  ---- Run from the code base root --------------------------------------------
+#    bash linux/security/proton_ag.sh --setup-type full --except meet
+#    bash linux/security/proton_ag.sh --status
+#
+#  ---- Sample call (a): all options, from another script ----------------------
+#    PROTON_SCRIPT="$SECURITY_DIR/proton_ag.sh"
 #    proton_rc=0
 #    bash "$PROTON_SCRIPT" \
 #      --setup-type "$SETUP_TYPE" --lumo --bridge --except meet \
+#      --light-tools vpn,mail --full-tools vpn,mail,pass,drive \
 #      --desktop "$DESKTOP" \
 #      --filename-timestamp "$FILENAME_TIMESTAMP" \
 #      --real-user "$REAL_USER" --home-dir "$HOME_DIR" \
@@ -52,6 +73,7 @@
 #      --sysupdate-code-base-dir "$SYSUPDATE_CODE_BASE_DIR" \
 #      --channel stable --min-rollout 0.1 --min-age-days 0 \
 #      --vpn-key-fingerprint "$VPN_FPR" --mailto-handler org.mozilla.Thunderbird.desktop \
+#      --nextdns-ips "$NEXTDNS_IP1,$NEXTDNS_IP2" --vpn-tray-servers "$SRV1,$SRV2,$SRV3" \
 #      --ntfy-url "$NTFY_URL" --force --no-scan --dry-run --skip-install --debug \
 #      || proton_rc=$?
 #    case "$proton_rc" in
@@ -61,14 +83,15 @@
 #    esac
 #
 #  ---- Sample call (b): mandatory only (everything has a default) --------------
-#    bash "$PROTON_SCRIPT"                       # light: vpn + mail
-#    bash "$PROTON_SCRIPT" --setup-type full     # everything except bridge
+#    bash "$PROTON_SCRIPT"                       # light
+#    bash "$PROTON_SCRIPT" --setup-type full     # FULL_TOOLS
 #    bash "$PROTON_SCRIPT" --vpn --pass          # exactly these two
 #
-#  ---- Sample call (c): verification / status / update --------------------------
+#  ---- Sample call (c): verification / status / update / diagnostics -----------
 #    bash "$PROTON_SCRIPT" --verify-setup
 #    bash "$PROTON_SCRIPT" --status
-#    bash "$PROTON_SCRIPT" --update              # update what is installed
+#    bash "$PROTON_SCRIPT" --update
+#    bash "$PROTON_SCRIPT" --diagnose
 #
 #  Both "--opt value" and "--opt=value" are accepted.
 #
@@ -83,6 +106,9 @@
 #    `set -u` (typos in variable names become errors) and `pipefail` (a failing
 #    curl in `curl | grep` is not hidden) ARE used.  `set -x` is only available
 #    through --debug and goes to a private file, never to the terminal or log.
+#
+#  Downloads are never deleted by this script: every run keeps its own directory
+#  (RPMs, binaries, manifests) under the script-data downloads folder.
 ##################################################################################
 
 set -u
@@ -160,6 +186,23 @@ FILENAME_TIMESTAMP=""
 
 SETUP_TYPE="light"        # light|minimal|full|none  (see Overview)
 SETUP_TYPE_GIVEN=0        # 1 when --setup-type was passed explicitly
+
+# What the presets install.  Space- or comma-separated tool keys (vpn mail pass
+# authenticator meet lumo drive passcli bridge).  Edit here for a permanent change,
+# or pass --light-tools / --full-tools for a single run.
+LIGHT_TOOLS="vpn mail"
+FULL_TOOLS="vpn mail pass authenticator meet lumo drive passcli"
+
+# ---- Proton VPN settings written into ~/.config/Proton/VPN (see vpn config) ----
+# DNS servers to use INSIDE the VPN (Custom DNS; NetShield is switched off because
+# Proton treats the two as mutually exclusive).  Fill in the IPv4 addresses of the
+# NextDNS configuration of this device, comma separated, for example
+# "A.B.C.D,E.F.G.H".  Empty = leave the VPN's DNS settings alone.
+NEXTDNS_IPS=""
+# Server names for the tray icon's right-click menu ("Pinned tray connections"),
+# comma separated, for example "CH#10,SE#25,NL#40".  Empty = leave unchanged.
+VPN_TRAY_SERVERS=""
+VPN_DISABLE_TELEMETRY=1   # 1 = turn off anonymous usage statistics and crash reports
 CHANNEL="stable"          # stable | beta | earlyaccess | alpha
 # MIN_ROLLOUT="1"         # fraction 0..1: only builds rolled out to everybody
 MIN_ROLLOUT="0.1"         # accept builds already at >= 10 % rollout (see Notes 3)
@@ -175,10 +218,10 @@ UPDATE_MODE=0
 STATUS_MODE=0
 VERIFY_ONLY=0
 UNATTENDED=0              # set by the systemd timer: root, no sudo, no desktop integration
+VPN_CONFIG_ONLY=0
+DIAGNOSE=0
 DEBUG=0
 
-KEEP_DOWNLOAD_RUNS=2     # newest download directories kept (they hold large RPMs)
-KEEP_LOG_RUNS=30          # newest log and backup directories kept
 HEARTBEAT_SECS=20         # a "still running" line is printed this often during long steps
 
 # Download URLs must be https and on one of these hosts (extended regex).
@@ -203,17 +246,24 @@ declare -A KNOWN_VPN_KEY_FPR=(
 # Tool catalogue
 ##################################################################################
 # Install order matters only for readability of the summary.
-ALL_TOOLS=(vpn mail pass authenticator meet lumo bridge)
-PRESET_LIGHT=(vpn mail)
-PRESET_FULL=(vpn mail pass authenticator meet lumo)
+ALL_TOOLS=(vpn mail pass authenticator meet lumo drive passcli bridge)
 
 declare -A TOOL_NAME=(
   [vpn]="Proton VPN"            [mail]="Proton Mail"      [pass]="Proton Pass"
   [authenticator]="Proton Authenticator" [meet]="Proton Meet"
   [lumo]="Lumo Desktop"         [bridge]="Proton Mail Bridge"
+  [drive]="Proton Drive CLI"    [passcli]="Proton Pass CLI"
 )
 
-# Lower-case regex that identifies the installed RPM of each tool.  Names are
+# How each tool is delivered:
+#   repo = dnf repository (VPN)   rpm = RPM named in a manifest
+#   bin  = single executable named in a manifest
+declare -A TOOL_KIND=(
+  [vpn]=repo [mail]=rpm [pass]=rpm [authenticator]=rpm [meet]=rpm [lumo]=rpm
+  [bridge]=rpm [drive]=bin [passcli]=bin
+)
+
+# Lower-case regex that identifies the installed RPM of each RPM tool.  Names are
 # matched case-insensitively (the candidate is lower-cased first).  Package names
 # that turn out differently are learned automatically after the first install
 # (see learn_pkg_name) so a wrong guess here never breaks --update.
@@ -227,13 +277,28 @@ declare -A TOOL_PKG_RE=(
   [bridge]='^(protonmail-bridge|proton-?mail-bridge)$'
 )
 
-# Tools installed from an RPM that Proton publishes outside any dnf repository.
-# These are the ones that need an updater (the VPN is handled by dnf itself).
-MANIFEST_TOOLS=(mail pass authenticator meet lumo bridge)
+# Where single-binary tools are installed (root-owned, so the root update timer
+# can replace them and a user-level process cannot tamper with them).
+declare -A TOOL_BIN_PATH=(
+  [drive]="/usr/local/bin/proton-drive"
+  [passcli]="/usr/local/bin/pass-cli"
+)
 
-# Tools whose RPM must carry a valid GPG signature (value = URL of the public key).
+# Tools that are updated by this script (everything that is not in a dnf repo).
+MANIFEST_TOOLS=(mail pass authenticator meet lumo bridge drive passcli)
+
+# RPM signature policy.  Value = URL of Proton's public key.  The policy decides
+# what a missing/failed verification means:
+#   require       the RPM must verify, otherwise nothing is installed
+#   since:X.Y.Z   Proton signs releases from version X.Y.Z on; those must verify,
+#                 older ones only produce a warning
 declare -A TOOL_SIG_KEY_URL=(
   [bridge]="https://proton.me/download/bridge/bridge_pubkey.gpg"
+  [mail]="https://proton.me/download/mail/linux/RPM-GPG-KEY-proton-mail"
+)
+declare -A TOOL_SIG_POLICY=(
+  [bridge]="require"
+  [mail]="since:1.16.0"
 )
 
 # Manifest candidates per tool.  Every candidate is queried and the highest
@@ -253,12 +318,28 @@ manifest_urls_for() {
     bridge)        printf '%s\n' \
                      "https://proton.me/download/bridge/version_linux.json" \
                      "https://proton.me/download/bridge/current_version_linux.json" ;;
+    drive)         printf '%s\n' "https://proton.me/download/drive/cli/version.json" ;;
+    passcli)       # the beta channel has its own manifest file
+                   [[ "$CHANNEL" == stable ]] || printf '%s\n' "https://proton.me/download/pass-cli/versions.beta.json"
+                   printf '%s\n' "https://proton.me/download/pass-cli/versions.json" ;;
     *) return 1 ;;
   esac
 }
 # Manifest shape: "releases" = Proton's Releases[]/File[] format, "flat" = one
 # record with a Version and an rpm file name (Bridge's older format).
 tool_manifest_kind() { [[ "$1" == bridge ]] && printf flat || printf releases; }
+
+# Regex that picks the right file for this machine out of a binary manifest.
+bin_url_regex() {
+  local m; m="$(uname -m)"
+  case "$1:$m" in
+    drive:x86_64)    printf '%s' '/linux-x64/proton-drive$' ;;
+    drive:aarch64)   printf '%s' '/linux-arm64/proton-drive$' ;;
+    passcli:x86_64)  printf '%s' 'linux-x86_64([^/]*)?$' ;;
+    passcli:aarch64) printf '%s' 'linux-aarch64([^/]*)?$' ;;
+    *) return 1 ;;
+  esac
+}
 
 canon_tool() {
   case "${1,,}" in
@@ -269,6 +350,8 @@ canon_tool() {
     meet|protonmeet|proton-meet)         printf meet ;;
     lumo|lumo-desktop)                   printf lumo ;;
     bridge|mail-bridge|protonmail-bridge) printf bridge ;;
+    drive|drive-cli|drivecli|proton-drive) printf drive ;;
+    pass-cli|passcli|pass_cli)           printf passcli ;;
     *) return 1 ;;
   esac
 }
@@ -279,23 +362,33 @@ canon_tool() {
 ##################################################################################
 usage() {
   cat <<'USAGE'
-Usage: proton_ag.sh [options]
+Usage: bash linux/security/proton_ag.sh [options]
 
 Tool selection (see the Overview at the top of the script):
-  -t, --setup-type TYPE         light|minimal (vpn+mail, default) | full | none
+  -t, --setup-type TYPE         light|minimal (default) | full | none
+      --light-tools a,b         replace the tools installed by "light"
+      --full-tools a,b          replace the tools installed by "full"
       --vpn --mail --pass --authenticator --meet --lumo --bridge
-                                add the tool to the selection
+      --drive-cli --pass-cli    add the tool to the selection
       --all                     every tool, including bridge
       --tools a,b,c             same as the flags above, as a comma list
       --except a,b              remove tools from the selection
+  Tool keys: vpn mail pass authenticator meet lumo drive passcli bridge
 
 Modes:
-      --update                  check and update ONLY tools that are installed
+      --update                  update ONLY tools that are installed (ignores
+                                --setup-type; tool flags / --except narrow it)
       --status                  show installed vs latest versions; change nothing
       --verify-setup            run the verification checks only
+      --vpn-config              only apply the Proton VPN settings (below)
+      --diagnose                time every external step to find what hangs
       --force                   reinstall even if the version is current
       --dry-run                 resolve versions/URLs only; change nothing
       --skip-install            download and verify, but do not install
+
+Proton VPN settings (applied after install or with --vpn-config):
+      --nextdns-ips A,B         Custom DNS inside the VPN (IPv4), NetShield off
+      --vpn-tray-servers a,b,c  server names for the tray right-click menu
 
 Environment (all optional; auto-detected):
   -d, --desktop NAME            kde|gnome|...
@@ -303,7 +396,7 @@ Environment (all optional; auto-detected):
       --real-user USER          must be the invoking user (default: current)
       --home-dir PATH
       --script-data-dir PATH    default: ~/nb/nb_script_data
-      --sysupdate-code-base-dir P  default: ~/nb/CodeProjects/system_update
+      --sysupdate-code-base-dir P  default: derived from this script's location
 
 Policy:
       --channel CH              stable|beta|earlyaccess|alpha (default stable)
@@ -324,12 +417,13 @@ ALL_FLAG=0
 
 add_tool_list() {   # add_tool_list "a,b,c" ARRAYNAME
   local list="$1" name="$2" item canon
-  local -n target="$name"
-  IFS=',' read -r -a _items <<<"$list"
+  local -n dest_list="$name"
+  # Accept "a,b c" (commas and/or spaces).
+  read -r -a _items <<<"${list//,/ }"
   for item in "${_items[@]}"; do
     [[ -n "$item" ]] || continue
     canon="$(canon_tool "$item")" || die "Unknown tool '$item' (valid: ${ALL_TOOLS[*]})"
-    target+=("$canon")
+    dest_list+=("$canon")
   done
 }
 
@@ -352,10 +446,13 @@ parse_args() {
       --update)       UPDATE_MODE=1; shift; continue ;;
       --status)       STATUS_MODE=1; shift; continue ;;
       --verify-setup) VERIFY_ONLY=1; shift; continue ;;
+      --vpn-config)   VPN_CONFIG_ONLY=1; shift; continue ;;
+      --diagnose)     DIAGNOSE=1; shift; continue ;;
       --unattended)   UNATTENDED=1; shift; continue ;;
       --debug)        DEBUG=1; shift; continue ;;
       --all)          ALL_FLAG=1; shift; continue ;;
-      --vpn|--mail|--pass|--authenticator|--auth|--meet|--lumo|--bridge)
+      --vpn|--mail|--pass|--authenticator|--auth|--meet|--lumo|--bridge|\
+      --drive|--drive-cli|--pass-cli|--passcli)
         EXPLICIT_TOOLS+=("$(canon_tool "${1#--}")"); shift; continue ;;
     esac
     # --- options with a value ---
@@ -365,7 +462,7 @@ parse_args() {
       -t|--setup-type|-d|--desktop|--filename-timestamp|--real-user|--home-dir|\
       --script-data-dir|--sysupdate-code-base-dir|--channel|--min-rollout|\
       --min-age-days|--vpn-key-fingerprint|--mailto-handler|--ntfy-url|\
-      --tools|--except) ;;
+      --tools|--except|--light-tools|--full-tools|--nextdns-ips|--vpn-tray-servers) ;;
       *) die "Unknown option: $1 (see --help)" ;;
     esac
     (($# >= 2)) || die "Option $1 needs a value (see --help)"
@@ -383,6 +480,10 @@ parse_args() {
       --vpn-key-fingerprint)      VPN_KEY_FINGERPRINT="$2" ;;
       --mailto-handler)           MAILTO_HANDLER="$2" ;;
       --ntfy-url)                 NTFY_URL="$2" ;;
+      --light-tools)              LIGHT_TOOLS="$2" ;;
+      --full-tools)               FULL_TOOLS="$2" ;;
+      --nextdns-ips)              NEXTDNS_IPS="$2" ;;
+      --vpn-tray-servers)         VPN_TRAY_SERVERS="$2" ;;
       --tools)                    add_tool_list "$2" EXPLICIT_TOOLS ;;
       --except)                   add_tool_list "$2" EXCLUDED_TOOLS ;;
       *) die "Unknown option: $1 (see --help)" ;;
@@ -395,24 +496,39 @@ parse_args() {
 declare -a SELECTED_TOOLS=()
 compute_selection() {
   local -A sel=()
-  local t
+  local t item canon
 
-  if ((SETUP_TYPE_GIVEN)); then
+  # Preset lists are validated here, so a typo in LIGHT_TOOLS/FULL_TOOLS is caught
+  # no matter whether the list came from the variable or from an option.
+  preset_add() {   # preset_add "list as text"
+    read -r -a _p <<<"${1//,/ }"
+    for item in "${_p[@]}"; do
+      [[ -n "$item" ]] || continue
+      canon="$(canon_tool "$item")" || die "Unknown tool '$item' in a preset list (valid: ${ALL_TOOLS[*]})"
+      sel[$canon]=1
+    done
+  }
+
+  if ((UPDATE_MODE || STATUS_MODE || VERIFY_ONLY)); then
+    # These modes only LOOK at tools that already exist, so a preset would just
+    # hide installed tools from them.  Start from everything; explicit tool flags
+    # (and --except) narrow it down.  A calling script that always passes
+    # --setup-type therefore still updates every installed tool.
+    ((SETUP_TYPE_GIVEN)) && log_info "--setup-type is ignored in update/status/verify mode (all installed tools are considered)"
+    if ((${#EXPLICIT_TOOLS[@]} == 0 || ALL_FLAG)); then
+      for t in "${ALL_TOOLS[@]}"; do sel[$t]=1; done
+    fi
+  elif ((SETUP_TYPE_GIVEN)); then
     case "$SETUP_TYPE" in
-      light|minimal|min) for t in "${PRESET_LIGHT[@]}"; do sel[$t]=1; done ;;
-      full)              for t in "${PRESET_FULL[@]}";  do sel[$t]=1; done ;;
+      light|minimal|min) preset_add "$LIGHT_TOOLS" ;;
+      full)              preset_add "$FULL_TOOLS" ;;
       all)               ALL_FLAG=1 ;;
       none)              ;;
       *) die "--setup-type must be light (alias minimal), full, all or none" ;;
     esac
   elif ((${#EXPLICIT_TOOLS[@]} == 0 && ALL_FLAG == 0)); then
-    # Nothing chosen at all.  Install mode falls back to the light preset;
-    # update/status/verify look at everything that might be installed.
-    if ((UPDATE_MODE || STATUS_MODE || VERIFY_ONLY)); then
-      for t in "${ALL_TOOLS[@]}"; do sel[$t]=1; done
-    else
-      for t in "${PRESET_LIGHT[@]}"; do sel[$t]=1; done
-    fi
+    # Nothing chosen at all: the light preset is the default.
+    preset_add "$LIGHT_TOOLS"
   fi
 
   ((ALL_FLAG)) && for t in "${ALL_TOOLS[@]}"; do sel[$t]=1; done
@@ -457,6 +573,7 @@ resolve_settings() {
   fi
   [[ -z "$MAILTO_HANDLER" || "$MAILTO_HANDLER" =~ ^[A-Za-z0-9._-]+\.desktop$ ]] || die "--mailto-handler must look like org.mozilla.Thunderbird.desktop"
   [[ -z "$NTFY_URL" || "$NTFY_URL" =~ ^https://[^[:space:]]+$ ]] || die "--ntfy-url must be an https URL"
+  validate_vpn_settings
 
   # --status is "--update --dry-run" with a table at the end.
   if ((STATUS_MODE)); then UPDATE_MODE=1; DRY_RUN=1; fi
@@ -477,7 +594,15 @@ resolve_settings() {
     [[ -n "$HOME_DIR" && -d "$HOME_DIR" ]] || die "Could not determine home directory for $REAL_USER"
     NBDIR="$HOME_DIR/nb"
     : "${SCRIPT_DATA_DIR:=$NBDIR/nb_script_data}"
-    : "${SYSUPDATE_CODE_BASE_DIR:=$NBDIR/CodeProjects/system_update}"
+    # The code base root is two levels above this script when it lives in
+    # <root>/linux/security/ (the intended location), so it works from any
+    # working directory and with relative invocations such as
+    # `bash linux/security/proton_ag.sh`.  Otherwise fall back to the standard path.
+    if [[ -z "$SYSUPDATE_CODE_BASE_DIR" ]]; then
+      local here; here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+      if [[ "$here" == */linux/security ]]; then SYSUPDATE_CODE_BASE_DIR="${here%/linux/security}"
+      else SYSUPDATE_CODE_BASE_DIR="$NBDIR/CodeProjects/system_update"; fi
+    fi
     : "${FILENAME_TIMESTAMP:=$(date +%Y-%m-%d_%H-%M-%S)}"
   fi
 
@@ -496,6 +621,32 @@ resolve_settings() {
   GETTER_DIR="${SYSUPDATE_CODE_BASE_DIR:-}/linux/commong"
 }
 
+# Normalised VPN settings (filled by validate_vpn_settings).
+declare -a VPN_DNS_LIST=() VPN_TRAY_LIST=()
+validate_vpn_settings() {
+  local ip oct item; local -a parts=()
+  VPN_DNS_LIST=(); VPN_TRAY_LIST=()
+  if [[ -n "$NEXTDNS_IPS" ]]; then
+    read -r -a parts <<<"${NEXTDNS_IPS//,/ }"
+    for ip in "${parts[@]}"; do
+      [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] \
+        || die "DNS address '$ip' is not an IPv4 address (Proton's custom DNS list takes IPv4)"
+      for oct in "${BASH_REMATCH[@]:1}"; do ((10#$oct <= 255)) || die "DNS address '$ip' has an octet above 255"; done
+      VPN_DNS_LIST+=("$ip")
+    done
+  fi
+  if [[ -n "$VPN_TRAY_SERVERS" ]]; then
+    read -r -a parts <<<"${VPN_TRAY_SERVERS//,/ }"
+    for item in "${parts[@]}"; do
+      item="${item^^}"
+      # Server names look like CH#10, US-NY#25, CH-US#3 (Secure Core), SE-FREE#1.
+      [[ "$item" =~ ^[A-Z]{2}(-[A-Z]+){0,2}#[0-9]+$ ]] \
+        || die "Server name '$item' does not look like CH#10 / US-NY#25 / CH-US#3"
+      VPN_TRAY_LIST+=("$item")
+    done
+  fi
+}
+
 normalise_desktop() {
   case "${1,,}" in
     *kde*|*plasma*) printf kde ;;
@@ -509,7 +660,7 @@ detect_desktop() {
   ((UNATTENDED)) && { DESKTOP="none"; return 0; }
   local raw="$DESKTOP" getter="$GETTER_DIR/get_desktop_env.sh"
   # 1) value from caller  2) getter script  3) the session's own variables
-  if [[ -z "$raw" && -r "$getter" ]]; then raw="$(bash "$getter" 2>/dev/null | head -n1)"; fi
+  if [[ -z "$raw" && -r "$getter" ]]; then raw="$(timeout 10 bash "$getter" </dev/null 2>/dev/null | head -n1)"; fi
   [[ -n "$raw" ]] || raw="${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}"
   DESKTOP="$(normalise_desktop "$raw")"
 }
@@ -527,7 +678,7 @@ detect_fedora_version() {
   from_rpm="$(rpm -E %fedora 2>/dev/null)"
   [[ "$from_rpm" =~ ^[0-9]+$ ]] || from_rpm=""
   from_getter=""
-  [[ -r "$getter" ]] && from_getter="$(sh "$getter" 2>/dev/null | head -n1)"
+  [[ -r "$getter" ]] && from_getter="$(timeout 10 sh "$getter" </dev/null 2>/dev/null | head -n1)"
   [[ "$from_getter" =~ ^[0-9]+$ ]] || from_getter=""
   if [[ -n "$from_rpm" && -n "$from_getter" && "$from_rpm" != "$from_getter" ]]; then
     log_warn "The getter script says Fedora $from_getter but rpm says $from_rpm; trusting rpm."
@@ -584,6 +735,7 @@ run_logged() {
 # the limit still works even though sudo itself cannot be killed by a user.
 as_root_logged() {
   local desc="$1" secs="$2"; shift 2
+  [[ "${1:-}" == dnf ]] && warn_if_pkg_busy
   # RUN_SLACK gives the outer (user-side) timer 30 s more than root's inner one,
   # so the inner timeout fires first and reports the real exit code.
   RUN_SLACK=30 run_logged "$desc" "$secs" "${ROOT[@]}" timeout -k 15 "$secs" "$@"
@@ -595,27 +747,77 @@ as_root_logged() {
 SUDO_KEEPALIVE_PID=""
 start_sudo_keepalive() {
   ((UNATTENDED)) && return 0
+  [[ -z "$SUDO_KEEPALIVE_PID" ]] || return 0      # already running
   sudo -v || die "sudo authentication failed; nothing was changed."
-  ( while kill -0 "$$" 2>/dev/null; do sleep 45; sudo -n -v 2>/dev/null || exit 0; done ) &
+  # The helper's output streams are closed on purpose.  If it kept the caller's
+  # stdout, a leftover `sleep` would hold the pipe open after this script exits and
+  # a calling script doing `bash proton_ag.sh | tee log` would wait for it.
+  ( exec >/dev/null 2>&1 </dev/null
+    while kill -0 "$$" 2>/dev/null; do sleep 45 & wait $!; sudo -n -v 2>/dev/null || exit 0; done ) &
   SUDO_KEEPALIVE_PID=$!
 }
-stop_sudo_keepalive() { [[ -n "$SUDO_KEEPALIVE_PID" ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null; return 0; }
+stop_sudo_keepalive() {
+  [[ -n "$SUDO_KEEPALIVE_PID" ]] || return 0
+  pkill -P "$SUDO_KEEPALIVE_PID" 2>/dev/null     # its current sleep
+  kill "$SUDO_KEEPALIVE_PID" 2>/dev/null
+  SUDO_KEEPALIVE_PID=""
+  return 0
+}
 
 # ---- network + verification primitives --------------------------------------
 # fetch URL DEST MAX_SECONDS
 # HTTPS only (also across redirects), TLS >= 1.2, retries on transient errors
 # (not on 404, so probing candidate URLs stays fast).  Written to DEST.part and
 # renamed on success so a half-finished download never looks complete.
+# FETCH_RC keeps curl's exit status so callers can tell "the file does not exist"
+# (22, an HTTP error) from "the network is broken" (6 DNS, 7 connect, 28 timeout,
+# 35/60 TLS).  FETCH_RETRIES (default 3) lowers the retry count for probing.
+FETCH_RC=0
 fetch() {
   local url="$1" dest="$2" max="$3"
-  if curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
-          --fail --silent --show-error --location \
-          --retry 3 --retry-delay 2 --connect-timeout 15 --max-time "$max" \
-          --output "$dest.part" "$url" 2>>"${LOG_FILE:-/dev/null}"; then
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+       --fail --silent --show-error --location \
+       --retry "${FETCH_RETRIES:-3}" --retry-delay 2 --connect-timeout 15 --max-time "$max" \
+       --output "$dest.part" "$url" 2>>"${LOG_FILE:-/dev/null}"
+  FETCH_RC=$?
+  if ((FETCH_RC == 0)); then
     mv -f -- "$dest.part" "$dest"
   else
     rm -f -- "$dest.part"; return 1
   fi
+}
+
+# Human-readable meaning of the curl exit codes that matter here.
+curl_rc_text() {
+  case "$1" in
+    6)  printf 'could not resolve the host name (DNS)' ;;
+    7)  printf 'could not connect (blocked, offline, or IPv6/IPv4 routing problem)' ;;
+    22) printf 'the server answered with an HTTP error (for example 404 not found)' ;;
+    28) printf 'timed out' ;;
+    35|60|77) printf 'TLS/certificate problem' ;;
+    *)  printf 'curl exit code %s' "$1" ;;
+  esac
+}
+
+# Scratch directories live on tmpfs ($XDG_RUNTIME_DIR, else /tmp) and not in the
+# download directory: that directory may be watched by an on-access virus scanner,
+# and a throw-away rpm or gpg database inside it makes every tiny file operation
+# wait for a scan.  All of them are removed on exit, even after an error.
+declare -a SCRATCH_DIRS=()
+make_scratch() {
+  local d
+  d="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/proton_ag.XXXXXX")" || return 1
+  SCRATCH_DIRS+=("$d"); printf '%s' "$d"
+}
+cleanup_scratch() { local d; for d in "${SCRATCH_DIRS[@]}"; do rm -rf -- "$d"; done; return 0; }
+
+# If another package manager is running, dnf waits for it (silently when its
+# output is piped).  Say so before starting, so a wait is not mistaken for a hang.
+warn_if_pkg_busy() {
+  local busy
+  busy="$(pgrep -a -x 'dnf|dnf5|dnf-3|yum|rpm|packagekitd|PackageKit|dnf-automatic|dnf5daemon-server' 2>/dev/null | head -n3)"
+  [[ -z "$busy" ]] || log_warn "another package-management process is running; dnf may wait for it: $(tr '\n' ';' <<<"$busy")"
+  return 0
 }
 
 url_is_allowed() { [[ "$1" =~ $PROTON_ALLOWED_URL_REGEX ]]; }
@@ -628,20 +830,27 @@ rpm_filename_from_url() {
   printf '%s' "$n"
 }
 
-verify_sha512() {
-  local file="$1" expected="$2" actual
-  actual="$(sha512sum "$file" | cut -d' ' -f1)"
+# verify_hash FILE EXPECTED : the algorithm follows the digest length
+# (64 hex = SHA-256, 128 hex = SHA-512).  A mismatch quarantines the file.
+verify_hash() {
+  local file="$1" expected="$2" actual algo
+  case "${#expected}" in
+    64)  algo="SHA-256"; actual="$(sha256sum "$file" | cut -d' ' -f1)" ;;
+    128) algo="SHA-512"; actual="$(sha512sum "$file" | cut -d' ' -f1)" ;;
+    *)   fail "unsupported digest length ${#expected}"; return 1 ;;
+  esac
   if [[ "$actual" == "$expected" ]]; then
-    log_success "$CURRENT_NAME: SHA-512 verified"
+    log_success "$CURRENT_NAME: $algo verified"
     return 0
   fi
   log_error "expected: $expected"
   log_error "actual:   $actual"
   # Rename so the bad file can never be installed by accident.
   mv -f -- "$file" "$file.REJECTED"
-  fail "SHA-512 mismatch (file quarantined as $(basename "$file").REJECTED)"
+  fail "$algo mismatch (file quarantined as $(basename "$file").REJECTED)"
   return 1
 }
+verify_sha512() { verify_hash "$@"; }   # kept for older callers
 
 # Basic sanity of a downloaded RPM before root touches it.  Prints nothing;
 # sets INSPECTED_NAME / INSPECTED_VERSION for the caller.
@@ -667,7 +876,7 @@ inspect_rpm() {
 #   return 0 = signature valid, 1 = signature BAD, 2 = could not be verified
 verify_rpm_signature() {
   local key="$1" rpmf="$2" scratch out rc=2
-  scratch="$(mktemp -d "$PROTON_CURRENT_DOWNLOAD_DIR/rpmdb.XXXXXX")" || return 2
+  scratch="$(make_scratch)" || return 2
   if timeout 60 rpm --dbpath "$scratch" --import "$key" >>"$LOG_FILE" 2>&1; then
     out="$(timeout 60 rpm --dbpath "$scratch" --checksig "$rpmf" 2>&1)"
     # "digests signatures OK" = signed and valid.  "digests OK" alone means the
@@ -739,8 +948,9 @@ learn_pkg_name() {   # learn_pkg_name KEY NAME
 # installed_info KEY -> sets INSTALLED_NAME / INSTALLED_VERSION ("" when absent)
 INSTALLED_NAME=""; INSTALLED_VERSION=""
 installed_info() {
-  local key="$1" re="${TOOL_PKG_RE[$1]}" n v lc learned
+  local key="$1" re="${TOOL_PKG_RE[$1]:-}" n v lc learned
   INSTALLED_NAME=""; INSTALLED_VERSION=""
+  if [[ "${TOOL_KIND[$key]}" == bin ]]; then bin_installed_info "$key"; return; fi
   [[ -n "$RPM_INVENTORY" ]] || refresh_inventory
   learned="$(awk -v k="$key" '$1==k {print $2}' "$PROTON_STATE_DIR/pkgnames" 2>/dev/null)"
   while IFS=$'\t' read -r n v; do
@@ -754,6 +964,22 @@ installed_info() {
     fi
   done <<<"$RPM_INVENTORY"
   [[ -n "$INSTALLED_NAME" ]]
+}
+
+# Single-binary tools: the version is remembered in a state file when the script
+# installs the binary.  A binary installed by hand is asked for its version, but
+# never by the root timer (it does not execute a program just to read a number).
+bin_installed_info() {
+  local key="$1" path="${TOOL_BIN_PATH[$1]}" v=""
+  INSTALLED_NAME=""; INSTALLED_VERSION=""
+  [[ -x "$path" ]] || return 1
+  INSTALLED_NAME="$path"
+  [[ -r "$PROTON_STATE_DIR/bin_$key.version" ]] && v="$(head -n1 "$PROTON_STATE_DIR/bin_$key.version")"
+  if [[ -z "$v" && "$(id -u)" -ne 0 ]]; then
+    v="$(timeout 10 "$path" --version </dev/null 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"
+  fi
+  INSTALLED_VERSION="${v:-0.0.0}"
+  return 0
 }
 
 # ---- manifest handling -------------------------------------------------------
@@ -889,23 +1115,110 @@ vpn_repo_release() {
     | head -n1 | sed -E 's/^fedora-([0-9]+)-.*/\1/'
 }
 
-# prune_old_runs BASE KEEP : delete all but the newest KEEP run directories of one
-# category (downloads, logs or backups).  Only directories literally named
-# proton_ag_* inside a directory literally named proton_ag are ever touched.
-# Downloaded app RPMs are 100 MB or more each, so without this the data directory
-# would grow with every run.
-prune_old_runs() {
-  local base="$1" keep="$2" d
-  [[ "${base##*/}" == proton_ag && -d "$base" ]] || return 0
-  local -a dirs=()
-  mapfile -t dirs < <(find "$base" -mindepth 1 -maxdepth 1 -type d -name 'proton_ag_*' | sort)
-  local n=$(( ${#dirs[@]} - keep )) i
-  for ((i = 0; i < n; i++)); do
-    d="${dirs[$i]}"
-    [[ "$d" == "$PROTON_CURRENT_DOWNLOAD_DIR" || "$d" == "$PROTON_CURRENT_LOG_DIR" || "$d" == "$PROTON_CURRENT_BACKUP_DIR" ]] && continue
-    rm -rf -- "$d" && log_info "pruned old run directory: $d"
+
+# ---- binary manifests ---------------------------------------------------------
+# select_bin_rows MANIFEST URL_REGEX -> "version<TAB>url<TAB>digest"
+# Two manifest shapes are understood:
+#   * Releases[] / File[] (Proton Drive CLI): release channel = $CHANNEL
+#   * anything else (Pass CLI): one current version; every object that carries a
+#     "url" matching URL_REGEX is a candidate
+# The digest is the first 64- or 128-hex string in the SAME object as the url, so
+# url and hash can never come from different entries.
+select_bin_rows() {
+  jq -r --arg chan "$CHANNEL" --arg re "$2" '
+    def hashof:
+      [ to_entries[] | select(.value | type == "string")
+        | select(.value | test("^[A-Fa-f0-9]{64}([A-Fa-f0-9]{64})?$")) | .value ] | .[0] // "";
+    def urlof: (.Url // .url // "") | tostring;
+    def verfrom($u): ($u | (try capture("/(?<v>[0-9]+(\\.[0-9]+)+)/").v catch ""));
+
+    ( [ (.Releases // [])[] | select(((.CategoryName // "") | ascii_downcase) == $chan) ] ) as $rels
+    | if ($rels | length) > 0 then
+        $rels[] | . as $r | ($r.File // [])[]
+        | select(urlof | test($re)) | select(urlof | test("^https://"))
+        | [ (($r.Version // "") | tostring), urlof, (hashof | ascii_downcase) ]
+      else
+        ((.version // .Version // "") | tostring) as $top
+        | [ .. | objects | select(has("url") or has("Url")) | select(urlof | test($re)) | select(urlof | test("^https://")) ] | .[]
+        | [ (if $top != "" then $top else verfrom(urlof) end), urlof, (hashof | ascii_downcase) ]
+      end
+    | select(.[0] != "" and .[2] != "")
+    | @tsv
+  ' "$1"
+}
+
+# On failure, log the shape of the manifest (key paths only) so an unexpected
+# layout can be understood from the log without opening the file.
+explain_bin_manifest() {
+  jq -r '[paths(scalars) | map(tostring) | join(".")] | .[:40] | join("  ")' "$1" 2>/dev/null \
+    | while IFS= read -r l; do log_info "$CURRENT_NAME: manifest key paths: $l"; done
+}
+
+# resolve_latest_bin KEY -> RESOLVED_VERSION / RESOLVED_URL / RESOLVED_SHA
+resolve_latest_bin() {
+  local key="$1" re url mf rows all="" best i=0
+  local -a urls
+  RESOLVED_VERSION=""; RESOLVED_URL=""; RESOLVED_SHA=""
+  re="$(bin_url_regex "$key")" || { log_warn "$CURRENT_NAME: no build for this CPU ($(uname -m))"; return 1; }
+  mapfile -t urls < <(manifest_urls_for "$key")
+  for url in "${urls[@]}"; do
+    i=$((i + 1)); mf="$MANIFEST_DIR/${key}_version_${i}.json"
+    if ! fetch "$url" "$mf" 120; then log_info "$CURRENT_NAME: manifest not available at $url ($(curl_rc_text "$FETCH_RC"))"; continue; fi
+    jq -e . "$mf" >/dev/null 2>&1 || { log_warn "$CURRENT_NAME: $url is not valid JSON; ignoring"; continue; }
+    rows="$(select_bin_rows "$mf" "$re")" || { log_warn "$CURRENT_NAME: could not parse $mf; ignoring"; continue; }
+    if [[ -n "$rows" ]]; then all+="$rows"$'\n'; else explain_bin_manifest "$mf"; fi
+    log_info "$CURRENT_NAME: manifest ok: $url"
   done
+  best="$(printf '%s' "$all" | sed '/^$/d' | sort -V -t $'\t' -k1,1 | tail -n1)"
+  [[ -n "$best" ]] || return 1
+  IFS=$'\t' read -r RESOLVED_VERSION RESOLVED_URL RESOLVED_SHA <<<"$best"
+  [[ -n "$RESOLVED_VERSION" && -n "$RESOLVED_URL" && -n "$RESOLVED_SHA" ]]
+}
+
+# ---- diagnostics (--diagnose) -------------------------------------------------
+# probe "label" MAX_SECONDS command args... : run, time and report one step.
+probe() {
+  local label="$1" secs="$2" start=$SECONDS rc out; shift 2
+  out="$(timeout "$secs" "$@" </dev/null 2>&1)"; rc=$?
+  if ((rc == 0)); then log_success "$(printf '%-34s ok   %ss' "$label" "$((SECONDS - start))")"
+  elif ((rc == 124)); then log_error "$(printf '%-34s TIMED OUT after %ss  <-- this is what hangs' "$label" "$secs")"
+  else log_warn "$(printf '%-34s failed (exit %s) after %ss: %s' "$label" "$rc" "$((SECONDS - start))" "$(head -c 160 <<<"$out" | tr '\n' ' ')")"; fi
   return 0
+}
+
+run_diagnose() {
+  log_step "Diagnostics (each step is limited to 20 s)"
+  local h t scratch url
+  for h in repo.protonvpn.com proton.me; do
+    probe "DNS lookup $h" 20 getent ahosts "$h"
+    probe "HTTPS $h (default route)" 20 curl -sS -o /dev/null --fail --max-time 15 "https://$h/"
+    probe "HTTPS $h over IPv4 only" 20 curl -4 -sS -o /dev/null --fail --max-time 15 "https://$h/"
+    probe "HTTPS $h over IPv6 only" 20 curl -6 -sS -o /dev/null --fail --max-time 15 "https://$h/"
+  done
+  probe "Proton VPN repo index (Fedora ${FEDORA_RELEASE_VERSION:-?})" 20 curl -sS -o /dev/null --fail --max-time 15 \
+        "https://repo.protonvpn.com/fedora-${FEDORA_RELEASE_VERSION:-45}-stable/protonvpn-stable-release/"
+  for t in "${SELECTED_TOOLS[@]}"; do
+    [[ "${TOOL_KIND[$t]}" == repo ]] && continue
+    while IFS= read -r url; do
+      probe "manifest $t: ${url#https://proton.me/download/}" 20 curl -sS -o /dev/null --fail --max-time 15 "$url"
+    done < <(manifest_urls_for "$t")
+  done
+  probe "rpm -E %fedora" 20 rpm -E %fedora
+  scratch="$(make_scratch)"
+  probe "rpm scratch database (init)" 20 rpm --dbpath "$scratch" --initdb
+  probe "gpg --version" 20 gpg --version
+  probe "jq --version" 20 jq --version
+  probe "dnf --version" 20 dnf --version
+  if ((UNATTENDED)); then :; else probe "sudo credentials cached (sudo -n)" 20 sudo -n true; fi
+  command -v clamdscan >/dev/null 2>&1 && probe "clamd answers (ping)" 20 clamdscan --ping 1:1
+  local g
+  for g in get_desktop_env.sh get_distro_name.sh; do
+    [[ -r "$GETTER_DIR/$g" ]] && probe "getter $g" 20 bash "$GETTER_DIR/$g"
+  done
+  local busy; busy="$(pgrep -a -x 'dnf|dnf5|yum|rpm|packagekitd|PackageKit' 2>/dev/null)"
+  if [[ -n "$busy" ]]; then log_warn "package-management processes running right now (dnf waits for these):"; printf '%s\n' "$busy"
+  else log_success "no other package manager is running"; fi
+  log_info "If every line above is ok, run the script with --debug and read <log dir>/xtrace.log, or while it is stuck run:  ps -ef --forest | grep -B2 -A6 proton_ag"
 }
 
 
@@ -925,7 +1238,9 @@ backup_existing_state() {
            "$AUTOUPDATE_LIBEXEC_DIR"/* \
            "${HOME_DIR:-/nonexistent}/.config/bleachbit/cleaners/proton_ag.xml" \
            "${HOME_DIR:-/nonexistent}/.var/app/org.bleachbit.BleachBit/config/bleachbit/cleaners/proton_ag.xml" \
-           "${HOME_DIR:-/nonexistent}/.config/mimeapps.list"; do
+           "${HOME_DIR:-/nonexistent}/.config/mimeapps.list" \
+           "${HOME_DIR:-/nonexistent}/.config/Proton/VPN/settings.json" \
+           "${HOME_DIR:-/nonexistent}/.config/Proton/VPN/app-config.json"; do
     # cp -a keeps modes/timestamps; --parents keeps the original directory layout
     # so files with the same name from different places cannot collide.
     if cp -a --parents -- "$f" "$PROTON_CURRENT_BACKUP_DIR/" 2>/dev/null; then
@@ -974,19 +1289,30 @@ ensure_vpn_repo() {
   local index="$MANIFEST_DIR/protonvpn_index.html"
 
   # Fallback loop: try the current Fedora release down to 40 if Proton has not
-  # published a repository for a brand-new release yet (404).
+  # published a repository for a brand-new release yet.  ONLY an HTTP error (the
+  # directory does not exist, curl exit 22) moves on to an older release.  A network
+  # problem (DNS, connect, timeout, TLS) stops immediately with an explanation:
+  # trying older releases cannot fix it, and every attempt would just wait for
+  # another timeout in silence.
   while ((v >= 40)); do
     root="https://repo.protonvpn.com/fedora-${v}-stable"
     base="$root/protonvpn-stable-release"
-    if fetch "$base/" "$index" 30; then
+    log_info "$CURRENT_NAME: looking for the repository package at $base/"
+    if FETCH_RETRIES=1 fetch "$base/" "$index" 30; then
       found_v="$v"
       if ((found_v != FEDORA_RELEASE_VERSION)); then
         log_warn "Proton repo for Fedora $FEDORA_RELEASE_VERSION not published yet; using Fedora $found_v fallback."
       fi
       break
     fi
+    if ((FETCH_RC != 22)); then
+      fail "cannot reach repo.protonvpn.com: $(curl_rc_text "$FETCH_RC"). Run with --diagnose to see which part of the network path fails."
+      return 1
+    fi
+    log_info "$CURRENT_NAME: no repository for Fedora $v ($(curl_rc_text "$FETCH_RC")); trying the previous release"
     v=$((v - 1))
   done
+
   [[ -n "$found_v" ]] || { fail "cannot read Proton repository index for Fedora $FEDORA_RELEASE_VERSION or recent fallbacks"; return 1; }
 
   # The index is an Apache directory listing.  Extract *.rpm name tokens (no HTML
@@ -1027,10 +1353,9 @@ ensure_vpn_repo() {
     local fpr="" known="${KNOWN_VPN_KEY_FPR[$found_v]:-}" gh
     if command -v gpg >/dev/null 2>&1; then
       # A throwaway GNUPGHOME keeps the user's real keyring and agent untouched.
-      gh="$(mktemp -d "$PROTON_CURRENT_DOWNLOAD_DIR/gnupg.XXXXXX")"
-      fpr="$(GNUPGHOME="$gh" gpg --batch --no-tty --show-keys --with-colons "$key_file" 2>/dev/null \
+      gh="$(make_scratch)"
+      fpr="$(GNUPGHOME="$gh" timeout 30 gpg --batch --no-tty --show-keys --with-colons "$key_file" </dev/null 2>/dev/null \
              | sed -n 's/^fpr:::::::::\([0-9A-F]*\):$/\1/p' | head -n1)"
-      rm -rf -- "$gh"
     fi
     if [[ -n "$fpr" ]]; then
       log_info "repo signing key fingerprint: $fpr"
@@ -1175,19 +1500,35 @@ install_manifest_tool() {
 
   dest="$PROTON_CURRENT_DOWNLOAD_DIR/$rpm_name"
   fetch "$url" "$dest" 900 || { fail "download failed: $url"; return 1; }
-  [[ "$sha" == "-" ]] || verify_sha512 "$dest" "$sha" || return 1
+  [[ "$sha" == "-" ]] || verify_hash "$dest" "$sha" || return 1
   inspect_rpm "$dest" || return 1
   [[ "${INSPECTED_NAME,,}" =~ ${TOOL_PKG_RE[$key]} ]] \
     || log_warn "$name: package name '$INSPECTED_NAME' is not what was expected; it will be remembered for future updates"
 
-  # Tools with a published GPG key must verify against it.
+  # GPG signature, when Proton publishes a key for this tool (policy: see the
+  # TOOL_SIG_POLICY table).  A BAD signature always stops the install; a missing
+  # one stops it only where the policy says signatures are mandatory.
   if [[ -n "${TOOL_SIG_KEY_URL[$key]:-}" ]]; then
-    local keyf="$PROTON_CURRENT_DOWNLOAD_DIR/${key}_pubkey.gpg"
+    local keyf="$PROTON_CURRENT_DOWNLOAD_DIR/${key}_pubkey.gpg" policy="${TOOL_SIG_POLICY[$key]:-require}" must=0 sigrc
+    case "$policy" in
+      require) must=1 ;;
+      since:*) version_ge "$version" "${policy#since:}" && must=1 ;;
+    esac
     url_is_allowed "${TOOL_SIG_KEY_URL[$key]}" || { fail "signature key URL is not on an allowed host"; return 1; }
-    fetch "${TOOL_SIG_KEY_URL[$key]}" "$keyf" 60 || { fail "could not download the signing key ${TOOL_SIG_KEY_URL[$key]}"; return 1; }
-    verify_rpm_signature "$keyf" "$dest" || { fail "GPG signature of the RPM could not be verified; not installing"; return 1; }
+    if fetch "${TOOL_SIG_KEY_URL[$key]}" "$keyf" 60; then
+      verify_rpm_signature "$keyf" "$dest"; sigrc=$?
+      case $sigrc in
+        0) ;;
+        1) fail "GPG signature of the RPM is BAD; not installing"; return 1 ;;
+        *) if ((must)); then fail "the RPM must be GPG-signed (version $version) but could not be verified; not installing"; return 1
+           else log_warn "$name: RPM not signed or not verifiable (acceptable for this version)"; fi ;;
+      esac
+    else
+      if ((must)); then fail "could not download the signing key ${TOOL_SIG_KEY_URL[$key]} ($(curl_rc_text "$FETCH_RC"))"; return 1
+      else log_warn "$name: signing key not downloadable; continuing on the SHA-512 check"; fi
+    fi
   elif [[ "$sha" == "-" ]]; then
-    fail "manifest has no SHA-512 and no signing key is configured; refusing to install"; return 1
+    fail "manifest has no checksum and no signing key is configured; refusing to install"; return 1
   fi
   scan_file "$dest" || return 1
 
@@ -1218,11 +1559,175 @@ install_manifest_tool() {
   esac
 }
 
+STEP_IDX=0; STEP_TOTAL=0
 install_tool() {   # install_tool KEY  (called through run_step)
-  log_step "${TOOL_NAME[$1]}"
-  if [[ "$1" == vpn ]]; then install_proton_vpn; else install_manifest_tool "$1"; fi
+  log_step "(${STEP_IDX}/${STEP_TOTAL}) ${TOOL_NAME[$1]}"
+  case "${TOOL_KIND[$1]}" in
+    repo) install_proton_vpn ;;
+    bin)  install_binary_tool "$1" ;;
+    *)    install_manifest_tool "$1" ;;
+  esac
 }
 
+
+##################################################################################
+# Setup: single-binary tools (drive passcli)
+##################################################################################
+# Proton publishes these as one executable plus a digest in a manifest; there is no
+# package.  The binary is verified, scanned and installed root-owned into
+# /usr/local/bin (atomically: copy to a temporary name, then rename).
+install_binary_tool() {
+  local key="$1" name="${TOOL_NAME[$1]}" target="${TOOL_BIN_PATH[$1]}"
+  local inst_ver inst_name state version url sha file magic size
+  installed_info "$key"; inst_ver="$INSTALLED_VERSION"; inst_name="$INSTALLED_NAME"
+
+  if ((UPDATE_MODE && ! STATUS_MODE)) && [[ -z "$inst_name" ]]; then
+    log_info "$name: not installed; skipping (--update only touches installed tools)"
+    record_status "$key" "" "" "not installed"; LAST_OK_DETAIL="~$name"; return 0
+  fi
+  if ((STATUS_MODE)) && [[ -z "$inst_name" ]] && ! resolve_latest_bin "$key"; then
+    record_status "$key" "" "?" "no manifest found"; log_warn "$name: no usable manifest found"
+    LAST_OK_DETAIL="~$name"; return 0
+  fi
+  resolve_latest_bin "$key" \
+    || { record_status "$key" "$inst_ver" "?" "manifest unusable"
+         fail "no usable manifest or no build for $(uname -m) (see the log for the manifest's key paths)"; return 1; }
+  version="$RESOLVED_VERSION"; url="$RESOLVED_URL"; sha="$RESOLVED_SHA"
+  url_is_allowed "$url" || { fail "download URL is not on an allowed Proton host: $url"; return 1; }
+  log_info "latest $name: $version   installed: ${inst_ver:-none}"
+  log_info "  url:    $url"
+  log_info "  digest: $sha"
+
+  if [[ -n "$inst_name" ]] && version_ge "$inst_ver" "$version" && ((!FORCE)); then
+    record_status "$key" "$inst_ver" "$version" "up to date"
+    LAST_OK_DETAIL="$name $inst_ver (already current)"; log_success "$name $inst_ver is already current"; return 0
+  fi
+  if [[ -n "$inst_name" ]]; then state="update available"; else state="not installed"; fi
+  record_status "$key" "$inst_ver" "$version" "$state"
+  if ((DRY_RUN)); then LAST_OK_DETAIL="$name $version ($state; dry-run, nothing downloaded)"; return 0; fi
+
+  file="$PROTON_CURRENT_DOWNLOAD_DIR/${key}_${version}_$(basename "$target")"
+  fetch "$url" "$file" 900 || { fail "download failed: $url ($(curl_rc_text "$FETCH_RC"))"; return 1; }
+  verify_hash "$file" "$sha" || return 1
+  # Sanity: a real Linux executable of plausible size, not an HTML error page.
+  magic="$(head -c4 "$file" | od -An -tx1 | tr -d ' \n')"
+  size="$(stat -c %s "$file")"
+  [[ "$magic" == "7f454c46" ]] || { fail "downloaded file is not a Linux executable (ELF) -- magic $magic"; return 1; }
+  ((size > 1000000)) || { fail "downloaded file is suspiciously small ($size bytes)"; return 1; }
+  scan_file "$file" || return 1
+  if ((SKIP_INSTALL)); then LAST_OK_DETAIL="$name $version downloaded and verified (skip-install): $file"; return 0; fi
+
+  "${ROOT[@]}" install -m 0755 -o root -g root "$file" "$target.new" \
+    && "${ROOT[@]}" mv -f "$target.new" "$target" \
+    || { "${ROOT[@]}" rm -f "$target.new"; fail "could not install $target"; return 1; }
+  command -v restorecon >/dev/null 2>&1 && "${ROOT[@]}" restorecon "$target" >/dev/null 2>&1
+  printf '%s\n' "$version" >"$PROTON_STATE_DIR/bin_$key.version"
+  record_status "$key" "$inst_ver" "$version" "ok"
+  if [[ -z "$inst_name" ]]; then LAST_OK_DETAIL="$name $version"; else LAST_OK_DETAIL="$name $inst_ver -> $version"; fi
+
+  # Both CLIs keep their login session in the desktop's secret store (Secret
+  # Service API: KWallet on Plasma, GNOME Keyring on GNOME) through libsecret.
+  if ! rpm -q libsecret >/dev/null 2>&1; then
+    as_root_logged "dnf install libsecret" 600 dnf install -y libsecret || log_warn "$name: libsecret could not be installed; login may fail"
+  fi
+  if (($(id -u) != 0)); then
+    local got; got="$(timeout 10 "$target" --version </dev/null 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"
+    if [[ "$got" == "$version" ]]; then log_success "$name reports version $got"
+    else log_warn "$name reports version '${got:-?}' (expected $version)"; fi
+  fi
+  case "$key" in
+    drive)   log_info "Drive CLI: sign in once with:  proton-drive auth login   (opens a browser)" ;;
+    passcli) log_info "Pass CLI: sign in once with:  pass-cli login   (opens a browser)" ;;
+  esac
+}
+
+
+##################################################################################
+# Proton VPN settings (custom DNS, tray servers, telemetry)
+##################################################################################
+# The Proton VPN GUI and CLI keep their settings in ~/.config/Proton/VPN:
+#   settings.json    custom_dns.{enabled,ip_list}, features.netshield, telemetry,
+#                    anonymous_crash_reports, ...
+#   app-config.json  GUI preferences, including tray_pinned_servers (what the
+#                    "Pinned tray connections" field in Settings -> General writes)
+# Rules this function follows (the same ones the app itself enforces):
+#   * the files are only edited while the GUI is NOT running (it caches settings
+#     in memory and would overwrite the change on exit);
+#   * custom DNS and NetShield are mutually exclusive, so NetShield is set to 0;
+#   * only the keys below are changed, every other key is preserved;
+#   * a missing file means the app has not been started/signed in yet: nothing is
+#     created (an incomplete file could confuse the app), re-run with --vpn-config;
+#   * a malformed file is reported and never overwritten;
+#   * every write is atomic (temp file + rename) and the originals are backed up.
+vpn_config_dir() { printf '%s' "${XDG_CONFIG_HOME:-$HOME_DIR/.config}/Proton/VPN"; }
+vpn_gui_running() { pgrep -u "$(id -u)" -f 'protonvpn-app|proton-vpn-gtk-app' >/dev/null 2>&1; }
+
+JSON_EDIT_RESULT=""
+# json_edit FILE FILTER [jq options...]  -> JSON_EDIT_RESULT = changed|unchanged|missing|malformed|error
+json_edit() {
+  local f="$1" filter="$2" tmp; shift 2
+  JSON_EDIT_RESULT=error
+  [[ -f "$f" ]] || { JSON_EDIT_RESULT=missing; return 1; }
+  jq -e . "$f" >/dev/null 2>&1 || { JSON_EDIT_RESULT=malformed; return 1; }
+  tmp="$(mktemp "$f.XXXXXX")" || return 1
+  if ! jq "$@" "$filter" "$f" >"$tmp" 2>>"${LOG_FILE:-/dev/null}"; then rm -f "$tmp"; return 1; fi
+  if [[ "$(jq -cS . "$f")" == "$(jq -cS . "$tmp")" ]]; then rm -f "$tmp"; JSON_EDIT_RESULT=unchanged; return 0; fi
+  chmod --reference="$f" "$tmp" 2>/dev/null
+  mv -f -- "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  JSON_EDIT_RESULT=changed
+}
+
+configure_vpn_settings() {
+  local dir settings app dns_json srv_json tele=false rc=0
+  dir="$(vpn_config_dir)"; settings="$dir/settings.json"; app="$dir/app-config.json"
+  ((VPN_DISABLE_TELEMETRY)) && tele=true
+  if ((${#VPN_DNS_LIST[@]} == 0 && ${#VPN_TRAY_LIST[@]} == 0)) && [[ "$tele" == false ]]; then
+    log_info "No Proton VPN settings requested (set NEXTDNS_IPS / VPN_TRAY_SERVERS or use the options)"; return 0
+  fi
+  log_step "Proton VPN settings"
+  if ((DRY_RUN)); then
+    log_info "dry-run: would set DNS=[${VPN_DNS_LIST[*]}] tray=[${VPN_TRAY_LIST[*]}] telemetry-off=$tele in $dir"; return 0
+  fi
+  installed_info vpn || { log_info "Proton VPN is not installed; settings not applied"; return 0; }
+  if vpn_gui_running; then
+    log_warn "Proton VPN is running; it keeps its settings in memory and would overwrite the change. Quit it (tray icon -> Quit), then run:  proton_ag.sh --vpn-config"
+    return 0
+  fi
+
+  dns_json="$(jq -cn '$ARGS.positional' --args "${VPN_DNS_LIST[@]}")"
+  srv_json="$(jq -cn '$ARGS.positional' --args "${VPN_TRAY_LIST[@]}")"
+
+  # --- settings.json: custom DNS (+ NetShield off), telemetry off ---
+  json_edit "$settings" '
+      (if ($dns | length) > 0
+         then .custom_dns = ((.custom_dns // {}) + {enabled: true, ip_list: $dns})
+              | .features = ((.features // {}) + {netshield: 0})
+         else . end)
+    | (if $tele then .telemetry = false | .anonymous_crash_reports = false else . end)' \
+    --argjson dns "$dns_json" --argjson tele "$tele"
+  case "$JSON_EDIT_RESULT" in
+    changed)   log_success "settings.json updated (custom DNS: ${VPN_DNS_LIST[*]:-unchanged}; telemetry off: $tele)" ;;
+    unchanged) log_info "settings.json already up to date" ;;
+    missing)   log_warn "$settings does not exist yet: start Proton VPN once and sign in, quit it, then run:  proton_ag.sh --vpn-config" ;;
+    malformed) fail "$settings is not valid JSON; left untouched"; rc=1 ;;
+    *)         fail "could not update $settings"; rc=1 ;;
+  esac
+  ((${#VPN_DNS_LIST[@]})) && [[ "$JSON_EDIT_RESULT" != missing ]] \
+    && log_info "Custom DNS is a paid-plan feature and replaces NetShield; it applies from the next connection"
+
+  # --- app-config.json: pinned tray servers ---
+  if ((${#VPN_TRAY_LIST[@]})); then
+    json_edit "$app" '.tray_pinned_servers = $srv' --argjson srv "$srv_json"
+    case "$JSON_EDIT_RESULT" in
+      changed)   log_success "app-config.json updated (tray servers: ${VPN_TRAY_LIST[*]})" ;;
+      unchanged) log_info "app-config.json already up to date" ;;
+      missing)   log_warn "$app does not exist yet: start Proton VPN once, quit it, then run:  proton_ag.sh --vpn-config" ;;
+      malformed) fail "$app is not valid JSON; left untouched"; rc=1 ;;
+      *)         fail "could not update $app"; rc=1 ;;
+    esac
+  fi
+  return "$rc"
+}
 
 ##################################################################################
 # Desktop integration (MIME defaults, BleachBit)
@@ -1443,6 +1948,22 @@ run_verification() {
     fi
   fi
 
+  if tool_selected vpn && ! ((UNATTENDED)) && installed_info vpn; then
+    local sf; sf="$(vpn_config_dir)/settings.json"
+    if ((${#VPN_DNS_LIST[@]})) && [[ -f "$sf" ]]; then
+      if jq -e --argjson dns "$(jq -cn '$ARGS.positional' --args "${VPN_DNS_LIST[@]}")" \
+           '.custom_dns.enabled == true and .custom_dns.ip_list == $dns' "$sf" >/dev/null 2>&1
+      then vcheck_ok "Proton VPN custom DNS is set to ${VPN_DNS_LIST[*]}"
+      else log_warn "verify: Proton VPN custom DNS is not set to ${VPN_DNS_LIST[*]} (run --vpn-config with the GUI closed)"; fi
+    fi
+    if ((${#VPN_TRAY_LIST[@]})) && [[ -f "$(vpn_config_dir)/app-config.json" ]]; then
+      if jq -e --argjson s "$(jq -cn '$ARGS.positional' --args "${VPN_TRAY_LIST[@]}")" '.tray_pinned_servers == $s' \
+           "$(vpn_config_dir)/app-config.json" >/dev/null 2>&1
+      then vcheck_ok "Proton VPN tray servers: ${VPN_TRAY_LIST[*]}"
+      else log_warn "verify: Proton VPN tray servers differ from ${VPN_TRAY_LIST[*]}"; fi
+    fi
+  fi
+
   if ! ((UNATTENDED)); then
     local t any=0
     for t in "${MANIFEST_TOOLS[@]}"; do installed_info "$t" && any=1; done
@@ -1478,7 +1999,10 @@ notify_ntfy() {   # notify_ntfy "message"
 ##################################################################################
 # Main
 ##################################################################################
+cleanup_on_exit() { stop_sudo_keepalive; cleanup_scratch; }
+
 main() {
+  trap cleanup_on_exit EXIT
   parse_args "$@"
   resolve_settings
   require_tools
@@ -1487,7 +2011,7 @@ main() {
   detect_fedora_version
 
   # Fresh run directories; the log file is created first so everything after this
-  # point is recorded.
+  # point is recorded.  Nothing in these directories is ever deleted by the script.
   mkdir -p "$PROTON_CURRENT_DOWNLOAD_DIR" "$MANIFEST_DIR" "$PROTON_CURRENT_LOG_DIR" "$PROTON_STATE_DIR" \
     || die "Cannot create the run directories under $SCRIPT_DATA_DIR"
   LOG_FILE="$PROTON_CURRENT_LOG_DIR/run.log"
@@ -1504,27 +2028,40 @@ main() {
 
   local mode="install"
   ((UPDATE_MODE)) && mode="update"; ((STATUS_MODE)) && mode="status"; ((VERIFY_ONLY)) && mode="verify"
+  ((VPN_CONFIG_ONLY)) && mode="vpn-config"; ((DIAGNOSE)) && mode="diagnose"
   log_info "mode=$mode tools=${SELECTED_TOOLS[*]} user=$REAL_USER desktop=${DESKTOP:-n/a} fedora=$FEDORA_RELEASE_VERSION channel=$CHANNEL min-rollout=$MIN_ROLLOUT min-age=${MIN_AGE_DAYS}d dry-run=$DRY_RUN force=$FORCE"
+  log_info "script: $(readlink -f "${BASH_SOURCE[0]}")   code base: ${SYSUPDATE_CODE_BASE_DIR:-n/a}"
   log_info "log directory: $PROTON_CURRENT_LOG_DIR"
   log_info "download directory: $PROTON_CURRENT_DOWNLOAD_DIR"
+
+  if ((DIAGNOSE)); then run_diagnose; summary_and_exit; fi
 
   if ((VERIFY_ONLY)); then
     run_verification
     summary_and_exit
   fi
 
-  # jq parses the manifests.  Dry runs must not change the system, so they only
-  # report when it is missing.
+  # jq parses the manifests and edits the Proton VPN settings.  Dry runs must not
+  # change the system, so they only report when it is missing.
   if ! command -v jq >/dev/null 2>&1; then
     ((DRY_RUN)) && die "jq is required (sudo dnf install jq)"
     log_warn "jq not found; installing it from Fedora's repositories"
     start_sudo_keepalive
-    as_root_logged "install jq" 300 dnf install -y jq || die "Could not install jq"
+    as_root_logged "dnf install jq" 600 dnf install -y jq || die "Could not install jq"
+  fi
+
+  if ((VPN_CONFIG_ONLY)); then
+    SELECTED_TOOLS=(vpn)     # this mode concerns the VPN only (also for verification)
+    # Settings live in the user's home: no sudo, no downloads.
+    backup_existing_state
+    CURRENT_NAME="Proton VPN settings"
+    if configure_vpn_settings; then SUCCEEDED+=("Proton VPN settings"); else FAILED+=("Proton VPN settings -- ${FAIL_REASON:-see log}"); fi
+    run_verification
+    summary_and_exit
   fi
 
   if ! ((DRY_RUN)); then
     start_sudo_keepalive
-    trap stop_sudo_keepalive EXIT
     # The weekly unattended run changes no configuration files, so it takes no backup.
     ((UNATTENDED)) || backup_existing_state
     # Install mode starts from a clean repository state (Reset section); update
@@ -1534,24 +2071,27 @@ main() {
 
   refresh_inventory
   local key
+  STEP_TOTAL=${#SELECTED_TOOLS[@]}
   for key in "${SELECTED_TOOLS[@]}"; do
+    STEP_IDX=$((STEP_IDX + 1))
     # Unattended runs skip the VPN: dnf already updates it from its repository.
     if ((UNATTENDED)) && [[ "$key" == vpn ]]; then continue; fi
     run_step "${TOOL_NAME[$key]}" install_tool "$key"
   done
 
-  if ((! DRY_RUN && ! UPDATE_MODE)) || ((! DRY_RUN && UPDATE_MODE && ! UNATTENDED)); then
+  # VPN settings are written after a fresh install or re-run of the installer, not
+  # during --update (an update must not change anybody's settings).
+  if ((! UPDATE_MODE && ! DRY_RUN)) && tool_selected vpn && [[ " ${SUCCEEDED[*]} " == *"Proton VPN"* ]]; then
+    run_step "Proton VPN settings" configure_vpn_settings
+  fi
+
+  if ((! DRY_RUN && ! UNATTENDED)); then
     refresh_inventory
     setup_bleachbit_cleaner
     apply_mailto_handler
     setup_auto_update_timer
   fi
 
-  if ((! DRY_RUN)); then
-    prune_old_runs "$PROTON_DOWNLOAD_DIR_BASE" "$KEEP_DOWNLOAD_RUNS"
-    prune_old_runs "$PROTON_LOG_DIR_BASE" "$KEEP_LOG_RUNS"
-    prune_old_runs "$PROTON_BACKUP_DIR_BASE" "$KEEP_LOG_RUNS"
-  fi
   ((STATUS_MODE)) && print_status_table
   if ((! DRY_RUN && ! UNATTENDED)); then run_verification; fi
   summary_and_exit
@@ -1580,8 +2120,8 @@ summary_and_exit() {
   fi
   log_info "Full log:   $LOG_FILE"
   log_info "Downloads/manifests kept in: $PROTON_CURRENT_DOWNLOAD_DIR"
-  if ((! VERIFY_ONLY && ! STATUS_MODE && ! UPDATE_MODE && ! DRY_RUN && ! UNATTENDED)); then
-    log_info "Post-install checklist (cannot be scripted safely): in each app's Settings turn off crash reports / usage statistics, and review what each app may access."
+  if ((! VERIFY_ONLY && ! STATUS_MODE && ! UPDATE_MODE && ! VPN_CONFIG_ONLY && ! DIAGNOSE && ! DRY_RUN && ! UNATTENDED)); then
+    log_info "Post-install checklist: Proton VPN telemetry is handled by this script; in Mail, Pass, Authenticator, Meet and Lumo turn off crash reports / usage statistics in each app's Settings."
   fi
 
   # Notify only when something changed or broke (not on every quiet weekly check).
@@ -1689,18 +2229,65 @@ fi
 #     invoking user's copy, so a script fix reaches the timer on the next manual run.
 #
 # 12. Things deliberately NOT automated
-#     * Proton Drive: no official Linux desktop app exists yet (an official CLI
-#       and a Linux client in development were announced in 2026).  Community
-#       clients are not installed by this script.
+#     * Proton Drive desktop app: none exists for Linux yet.  Only the official
+#       CLI is installed (drive).  Community GUIs are not installed by this script.
 #     * Lumo Code (a curl | sh installer for a coding CLI) is not used: piping a
 #       download into a shell skips every check above.
-#     * Telemetry/crash-report switches live inside each app's account settings.
+#     * Crash-report / usage-statistics switches of the other apps (Mail, Pass,
+#       Authenticator, Meet, Lumo) live in each app's own settings; only Proton VPN
+#       keeps them in a file, which is why only the VPN is handled (see 15).
 #     * Lumo Desktop's Connectors can run shell commands and edit files.  Consider
 #       an OpenSnitch rule per binary and keep each connector tool on "ask".
-#     * While Proton VPN is connected DNS goes through Proton, so a NextDNS profile
-#       does not apply unless Custom DNS is configured in the VPN app.  The VPN
-#       interface is managed by NetworkManager; assign it to a firewalld zone via
-#       the connection's zone setting if the default zone is not what you want.
+#     * The VPN interface is managed by NetworkManager; assign it to a firewalld
+#       zone via the connection's zone setting if the default zone is not wanted.
+#
+# 15. Proton VPN settings files (configure_vpn_settings)
+#     ~/.config/Proton/VPN/settings.json holds custom_dns.{enabled,ip_list},
+#     features.netshield, telemetry and anonymous_crash_reports;
+#     ~/.config/Proton/VPN/app-config.json holds tray_pinned_servers (the field
+#     "Settings -> General -> Pinned tray connections").  Key names come from
+#     Proton's own libraries as documented by third-party tools that edit the same
+#     files; Proton does not publish a schema, so a future release may rename keys.
+#     The function therefore only touches these keys, keeps all others, refuses to
+#     write while the GUI is running, never creates a missing file and never
+#     overwrites a malformed one.  Custom DNS replaces NetShield (the app treats them
+#     as mutually exclusive) and is a paid-plan feature.  Whether NextDNS applies
+#     the right profile inside the tunnel depends on how the addresses are
+#     authorised: addresses tied to a linked public IP do not work from a VPN exit,
+#     per-configuration addresses do.  Pinned entries must be SERVER names (CH#10);
+#     the app's own description of the field says "server names".
+#
+# 16. Single-binary tools (drive, passcli).  Manifests: drive/cli/version.json
+#     (Releases[]/File[] with SHA-512) and pass-cli/versions.json (one current
+#     version with SHA-256).  Proton signs neither the manifests nor the binaries,
+#     so trust is TLS to proton.me plus the digest.  The Pass CLI manifest layout
+#     is only partly documented; if no row matches, the log lists the manifest's
+#     key paths.  Both CLIs store their login in the Secret Service (libsecret).
+#     The Pass CLI also has its own `pass-cli update`; this script installs it
+#     root-owned in /usr/local/bin, so update it with this script instead.
+#
+# 17. Why the old script could look "stuck" with ClamAV and sudo ruled out.
+#     (a) The repository lookup tried Fedora N, N-1 ... 40 and every attempt could
+#         wait for a timeout (30 s x 4 tries) without printing anything; a network
+#         problem now stops at once and says why, only a real 404 moves on.
+#     (b) dnf writing into a pipe buffers its output, so a wait for the package
+#         lock (PackageKit, Discover, dnf-automatic) printed nothing; the script now
+#         names running package managers first and prints a heartbeat.
+#     (c) The throw-away rpm/gpg databases were created inside the download folder;
+#         where an on-access scanner watches that folder every tiny file operation
+#         can wait for a scan.  They now live on tmpfs.
+#     (d) The automatic jq install sent all output to the log file.
+#     None of these could be proven from the outside, which is why --diagnose
+#     exists: it times each external step and names the one that hangs.
+#
+# 18. Option model.  Presets are replaceable lists (LIGHT_TOOLS, FULL_TOOLS or
+#     --light-tools / --full-tools); tool flags add to an explicit --setup-type
+#     and are the whole selection without one; --update/--status/--verify-setup
+#     ignore the preset and look at everything that is installed.  Bridge is in no
+#     preset, but is included by --all.
+#
+# 19. Nothing in the download, log or backup directories is ever deleted by this
+#     script.  Each run has its own proton_ag_<timestamp> directory.
 #
 # 14. Version comparison uses `sort -V` after normalising - _ ~ to dots.  Plain
 #     numeric versions (1.9.0 < 1.10.0) compare correctly.  A pre-release suffix
@@ -1743,7 +2330,14 @@ fi
 #  Proton Mail Bridge, RPM install and verification:
 #    https://proton.me/support/install-bridge-linux-rpm-file
 #    https://proton.me/support/verifying-bridge-package
-#  Proton Drive status on Linux (CLI only so far): https://proton.me/blog/proton-drive-cli
+#  Proton Drive CLI (official):                    https://proton.me/blog/proton-drive-cli
+#    manifest: https://proton.me/download/drive/cli/version.json   index: https://proton.me/download/drive/cli/index.html
+#  Proton Pass CLI manifest and docs:              https://proton.me/download/pass-cli/versions.json
+#                                                  https://github.com/protonpass/pass-cli
+#  Proton Mail desktop RPM verification (GPG, v1.16+): https://proton.me/support/set-up-proton-mail-linux
+#  Proton VPN GUI: pinned tray connections:        https://protonvpn.com/support/use-linux-gui
+#  Third-party tool documenting settings.json keys: https://github.com/Dude-BTW/proton-net-optimizer
+#  All Proton apps (what exists for Linux):        https://protonapps.com/
 #  Third-party updater that confirms the Meet manifest:
 #    https://github.com/badenpiland/proton-apps-updater
 #  curl options (--proto, --retry):                https://curl.se/docs/manpage.html
@@ -1777,6 +2371,15 @@ fi
 #    rpm-files=0   -> Proton has not published an RPM there.
 #    Look at the raw file: <download dir>/manifests/<tool>_version_*.json
 #    Lower the gates:  --min-rollout 0 --min-age-days 0
+#
+#  Find out what is slow or hanging:
+#    bash linux/security/proton_ag.sh --diagnose
+#    ps -ef --forest | grep -B2 -A6 proton_ag      # while it appears stuck
+#  Apply only the VPN settings (GUI must be closed):
+#    bash linux/security/proton_ag.sh --vpn-config --nextdns-ips A.B.C.D,E.F.G.H --vpn-tray-servers CH#10,SE#25,NL#40
+#    cat ~/.config/Proton/VPN/settings.json | jq '.custom_dns, .features, .telemetry'
+#  Disk use of kept downloads (never deleted by the script):
+#    du -sh <script data dir>/downloads/proton_ag/*
 #
 #  Version / package checks:
 #    rpm -qa | grep -iE 'proton|lumo'
