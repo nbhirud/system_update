@@ -5,18 +5,23 @@
 #  proton_ag.sh -- install, update and configure every Proton tool that exists for
 #  a Linux PC, on Fedora.  Intended location: <code base>/linux/security/proton_ag.sh
 #
-#  Tools (pick any combination):
-#    vpn            Proton VPN GUI + CLI   (official dnf repository; dnf keeps it updated)
-#    mail           Proton Mail desktop    (includes Proton Calendar; GPG-signed RPM)
-#    pass           Proton Pass desktop    (RPM from Proton's version.json manifest)
-#    authenticator  Proton Authenticator   (RPM, manifest)
-#    meet           Proton Meet            (RPM, manifest)
-#    lumo           Lumo Desktop (AI)      (RPM, manifest)
-#    drive          Proton Drive CLI       (single binary, SHA-512 from manifest)
-#    passcli        Proton Pass CLI        (single binary, SHA-256 from manifest)
-#    bridge         Proton Mail Bridge     (IMAP/SMTP for Thunderbird; GPG-signed RPM)
-#  Not available from Proton for Linux (nothing to install): a Drive desktop app,
-#  Proton Wallet, a stand-alone Calendar app (Calendar lives inside the Mail app).
+#  Tools (pick any combination).  Every tool has its own name; nothing is shared:
+#    vpn            --vpn           Proton VPN GUI + CLI   (dnf repository)
+#    mail           --mail          Proton Mail desktop    (includes Calendar; signed RPM)
+#    pass           --pass          Proton Pass desktop app (RPM)
+#    authenticator  --authenticator Proton Authenticator   (RPM)
+#    meet           --meet          Proton Meet            (RPM)
+#    lumo           --lumo          Lumo Desktop (AI)      (RPM)
+#    lumocode       --lumo-code     Lumo Code, terminal coding agent (official installer;
+#                                   asks for a typed y/N confirmation first)
+#    drivecli       --drive-cli     Proton Drive command-line tool  (single binary)
+#    passcli        --pass-cli      Proton Pass command-line tool   (single binary)
+#    bridge         --bridge        Proton Mail Bridge     (IMAP/SMTP for Thunderbird; signed RPM)
+#  --drive is RESERVED for the Proton Drive desktop app.  Proton has announced it
+#  for Linux but has not released it, so --drive currently stops with an
+#  explanation; it will get its own installer when the app exists.
+#  Not available from Proton for Linux: Drive desktop app, Wallet; Calendar is part
+#  of the Mail app.
 #
 #  Presets (--setup-type).  The tool lists are plain variables near the top of this
 #  file (LIGHT_TOOLS, FULL_TOOLS) and can be replaced per run:
@@ -33,25 +38,42 @@
 #    --except a,b                -> remove tools from whatever was selected
 #    --update                    -> look at EVERY tool, update only those that are
 #                                   installed.  --setup-type is ignored in update
-#                                   mode; tool flags / --except narrow it down
-#                                   (--update --mail updates only mail, if installed).
+#                                   mode; tool flags / --except narrow it down.
 #
 #  Modes
-#    (default)       install the selection; tools already at the latest version
-#                    are skipped without downloading anything.
+#    (default)       install the selection, then configure it; tools already at the
+#                    latest version are skipped without downloading anything.
 #    --update        update only what is installed.
+#    --configure     apply the configuration below to installed tools (no installs).
 #    --status        read-only table: installed version vs latest available.
 #    --verify-setup  run only the verification checks (no changes at all).
-#    --vpn-config    only apply the Proton VPN settings below (no installs).
 #    --diagnose      time every external step (DNS, HTTPS, getters, rpm, gpg, dnf
 #                    lock, sudo) so a "stuck" run can be pinned down in seconds.
 #    --force         reinstall even when the installed version is current.
 #
-#  Proton VPN settings written automatically (when settings.json already exists,
-#  i.e. after the app has been started once, and the GUI is not running):
-#    --nextdns-ips A,B         Custom DNS = these IPv4 addresses, NetShield off
-#    --vpn-tray-servers a,b,c  server names for the tray's right-click menu
-#    telemetry and crash reports are switched off (VPN_DISABLE_TELEMETRY=1)
+#  Configuration (every item is optional and has a default; empty = leave alone).
+#  Set the variables near the top of this file, or pass  --config key=value
+#  (repeatable).  Booleans accept yes/no.
+#    key                       default  what it does
+#    vpn.dns                   (empty)  Custom DNS inside the VPN (IPv4 list, e.g. your
+#                                       NextDNS addresses); NetShield is switched off
+#    vpn.tray-servers          (empty)  server names in the tray's right-click menu
+#    vpn.disable-telemetry     yes      usage statistics + crash reports off
+#    bridge.disable-telemetry  yes      Bridge's daily usage heartbeat off
+#    bridge.disable-autoupdate yes      Bridge's self-updater off (this script updates it)
+#    passcli.disable-telemetry yes      PROTON_PASS_DISABLE_TELEMETRY=1 for the CLI
+#    passcli.key-provider      (empty)  keyring | fs | kernel | env  (CLI session key storage)
+#    passcli.default-vault     (empty)  `pass-cli settings set default-vault`
+#    passcli.default-format    (empty)  human | json
+#    passcli.log-level         (empty)  trace|debug|info|warn|error|off
+#    lumocode.harden-dir       yes      ~/.lumo made private (chmod 700)
+#    lumocode.model            (empty)  default model written to ~/.lumo/config.json
+#    lumocode.mouse-selection  (empty)  "classic" lets the terminal handle selection
+#    autostart                 (empty)  tools to start at login, e.g. vpn,pass
+#  Shortcuts: --nextdns-ips A,B   --vpn-tray-servers a,b,c
+#  Read-only audit (always): Lumo Desktop's shell / file-write permissions are
+#  reported by --verify-setup (their key names are not documented, so they are
+#  not changed automatically).
 #
 #  Exit status: 0 = everything requested succeeded, 1 = at least one failure,
 #  2 = usage / environment problem before anything was attempted.
@@ -64,8 +86,8 @@
 #    PROTON_SCRIPT="$SECURITY_DIR/proton_ag.sh"
 #    proton_rc=0
 #    bash "$PROTON_SCRIPT" \
-#      --setup-type "$SETUP_TYPE" --lumo --bridge --except meet \
-#      --light-tools vpn,mail --full-tools vpn,mail,pass,drive \
+#      --setup-type "$SETUP_TYPE" --lumo-code --bridge --except meet \
+#      --light-tools vpn,mail --full-tools vpn,mail,pass,drive-cli \
 #      --desktop "$DESKTOP" \
 #      --filename-timestamp "$FILENAME_TIMESTAMP" \
 #      --real-user "$REAL_USER" --home-dir "$HOME_DIR" \
@@ -74,6 +96,7 @@
 #      --channel stable --min-rollout 0.1 --min-age-days 0 \
 #      --vpn-key-fingerprint "$VPN_FPR" --mailto-handler org.mozilla.Thunderbird.desktop \
 #      --nextdns-ips "$NEXTDNS_IP1,$NEXTDNS_IP2" --vpn-tray-servers "$SRV1,$SRV2,$SRV3" \
+#      --config bridge.disable-autoupdate=yes --config autostart=vpn,pass \
 #      --ntfy-url "$NTFY_URL" --force --no-scan --dry-run --skip-install --debug \
 #      || proton_rc=$?
 #    case "$proton_rc" in
@@ -85,12 +108,13 @@
 #  ---- Sample call (b): mandatory only (everything has a default) --------------
 #    bash "$PROTON_SCRIPT"                       # light
 #    bash "$PROTON_SCRIPT" --setup-type full     # FULL_TOOLS
-#    bash "$PROTON_SCRIPT" --vpn --pass          # exactly these two
+#    bash "$PROTON_SCRIPT" --vpn --pass-cli      # exactly these two
 #
 #  ---- Sample call (c): verification / status / update / diagnostics -----------
 #    bash "$PROTON_SCRIPT" --verify-setup
 #    bash "$PROTON_SCRIPT" --status
 #    bash "$PROTON_SCRIPT" --update
+#    bash "$PROTON_SCRIPT" --configure
 #    bash "$PROTON_SCRIPT" --diagnose
 #
 #  Both "--opt value" and "--opt=value" are accepted.
@@ -108,7 +132,7 @@
 #    through --debug and goes to a private file, never to the terminal or log.
 #
 #  Downloads are never deleted by this script: every run keeps its own directory
-#  (RPMs, binaries, manifests) under the script-data downloads folder.
+#  (RPMs, binaries, manifests, installers) under the script-data downloads folder.
 ##################################################################################
 
 set -u
@@ -188,10 +212,10 @@ SETUP_TYPE="light"        # light|minimal|full|none  (see Overview)
 SETUP_TYPE_GIVEN=0        # 1 when --setup-type was passed explicitly
 
 # What the presets install.  Space- or comma-separated tool keys (vpn mail pass
-# authenticator meet lumo drive passcli bridge).  Edit here for a permanent change,
+# authenticator meet lumo lumocode drivecli passcli bridge).  Edit here for a permanent change,
 # or pass --light-tools / --full-tools for a single run.
 LIGHT_TOOLS="vpn mail"
-FULL_TOOLS="vpn mail pass authenticator meet lumo drive passcli"
+FULL_TOOLS="vpn mail pass authenticator meet lumo lumocode drivecli passcli"
 
 # ---- Proton VPN settings written into ~/.config/Proton/VPN (see vpn config) ----
 # DNS servers to use INSIDE the VPN (Custom DNS; NetShield is switched off because
@@ -203,6 +227,21 @@ NEXTDNS_IPS=""
 # comma separated, for example "CH#10,SE#25,NL#40".  Empty = leave unchanged.
 VPN_TRAY_SERVERS=""
 VPN_DISABLE_TELEMETRY=1   # 1 = turn off anonymous usage statistics and crash reports
+
+# ---- Optional configuration of the other tools (defaults are sensible; every ----
+# ---- value can also be passed as  --config key=value) --------------------------
+BRIDGE_DISABLE_TELEMETRY=1    # Bridge sends a daily usage heartbeat; 1 = disable it
+BRIDGE_DISABLE_AUTOUPDATE=1   # Bridge downloads its own builds and runs them instead of
+                              # the installed RPM; 1 = off, this script updates it instead
+PASSCLI_DISABLE_TELEMETRY=1   # sets PROTON_PASS_DISABLE_TELEMETRY=1 for the Pass CLI
+PASSCLI_KEY_PROVIDER=""       # keyring (default) | fs | kernel | env -- see Notes 20
+PASSCLI_DEFAULT_VAULT=""      # vault name used when --vault-name is omitted
+PASSCLI_DEFAULT_FORMAT=""     # human | json
+PASSCLI_LOG_LEVEL=""          # trace | debug | info | warn | error | off
+LUMOCODE_HARDEN_DIR=1         # ~/.lumo keeps session history as plain text: 1 = chmod 700
+LUMOCODE_MODEL=""             # default model, e.g. lumo-max (empty = Lumo Code's default)
+LUMOCODE_MOUSE_SELECTION=""   # "classic" = the terminal handles selecting/copying
+AUTOSTART_TOOLS=""            # tools started at login, e.g. "vpn,pass"; empty = none
 CHANNEL="stable"          # stable | beta | earlyaccess | alpha
 # MIN_ROLLOUT="1"         # fraction 0..1: only builds rolled out to everybody
 MIN_ROLLOUT="0.1"         # accept builds already at >= 10 % rollout (see Notes 3)
@@ -218,7 +257,7 @@ UPDATE_MODE=0
 STATUS_MODE=0
 VERIFY_ONLY=0
 UNATTENDED=0              # set by the systemd timer: root, no sudo, no desktop integration
-VPN_CONFIG_ONLY=0
+CONFIGURE_ONLY=0
 DIAGNOSE=0
 DEBUG=0
 
@@ -226,7 +265,11 @@ HEARTBEAT_SECS=20         # a "still running" line is printed this often during 
 
 # Download URLs must be https and on one of these hosts (extended regex).
 # Edit this if Proton ever serves files from a new domain.
-PROTON_ALLOWED_URL_REGEX='^https://([a-z0-9-]+\.)*(proton\.me|protonvpn\.com)/'
+PROTON_ALLOWED_URL_REGEX='^https://([a-z0-9-]+\.)*(proton\.me|protonvpn\.com|protondownload\.com)/'
+
+# Lumo Code is installed with Proton's own installer script (see install_lumocode).
+LUMOCODE_INSTALLER_URL="https://lumo.protondownload.com/code/latest/install.sh"
+LUMOCODE_RELEASE_URL="https://lumo.protondownload.com/code/latest/release.txt"
 
 # Paths of the optional unattended-update service (all root-owned, see Security).
 AUTOUPDATE_NAME="proton-ag-update"
@@ -246,21 +289,23 @@ declare -A KNOWN_VPN_KEY_FPR=(
 # Tool catalogue
 ##################################################################################
 # Install order matters only for readability of the summary.
-ALL_TOOLS=(vpn mail pass authenticator meet lumo drive passcli bridge)
+ALL_TOOLS=(vpn mail pass authenticator meet lumo lumocode drivecli passcli bridge)
 
 declare -A TOOL_NAME=(
   [vpn]="Proton VPN"            [mail]="Proton Mail"      [pass]="Proton Pass"
   [authenticator]="Proton Authenticator" [meet]="Proton Meet"
   [lumo]="Lumo Desktop"         [bridge]="Proton Mail Bridge"
-  [drive]="Proton Drive CLI"    [passcli]="Proton Pass CLI"
+  [drivecli]="Proton Drive CLI" [passcli]="Proton Pass CLI"
+  [lumocode]="Lumo Code"
 )
 
 # How each tool is delivered:
 #   repo = dnf repository (VPN)   rpm = RPM named in a manifest
 #   bin  = single executable named in a manifest
+#   script = Proton's own installer script, run only after an explicit y/N
 declare -A TOOL_KIND=(
   [vpn]=repo [mail]=rpm [pass]=rpm [authenticator]=rpm [meet]=rpm [lumo]=rpm
-  [bridge]=rpm [drive]=bin [passcli]=bin
+  [bridge]=rpm [drivecli]=bin [passcli]=bin [lumocode]=script
 )
 
 # Lower-case regex that identifies the installed RPM of each RPM tool.  Names are
@@ -280,12 +325,13 @@ declare -A TOOL_PKG_RE=(
 # Where single-binary tools are installed (root-owned, so the root update timer
 # can replace them and a user-level process cannot tamper with them).
 declare -A TOOL_BIN_PATH=(
-  [drive]="/usr/local/bin/proton-drive"
+  [drivecli]="/usr/local/bin/proton-drive"
   [passcli]="/usr/local/bin/pass-cli"
+  [lumocode]=""      # user-level (~/.local/bin/lumo); filled in by resolve_settings
 )
 
 # Tools that are updated by this script (everything that is not in a dnf repo).
-MANIFEST_TOOLS=(mail pass authenticator meet lumo bridge drive passcli)
+MANIFEST_TOOLS=(mail pass authenticator meet lumo bridge drivecli passcli)
 
 # RPM signature policy.  Value = URL of Proton's public key.  The policy decides
 # what a missing/failed verification means:
@@ -318,7 +364,7 @@ manifest_urls_for() {
     bridge)        printf '%s\n' \
                      "https://proton.me/download/bridge/version_linux.json" \
                      "https://proton.me/download/bridge/current_version_linux.json" ;;
-    drive)         printf '%s\n' "https://proton.me/download/drive/cli/version.json" ;;
+    drivecli)      printf '%s\n' "https://proton.me/download/drive/cli/version.json" ;;
     passcli)       # the beta channel has its own manifest file
                    [[ "$CHANNEL" == stable ]] || printf '%s\n' "https://proton.me/download/pass-cli/versions.beta.json"
                    printf '%s\n' "https://proton.me/download/pass-cli/versions.json" ;;
@@ -333,11 +379,20 @@ tool_manifest_kind() { [[ "$1" == bridge ]] && printf flat || printf releases; }
 bin_url_regex() {
   local m; m="$(uname -m)"
   case "$1:$m" in
-    drive:x86_64)    printf '%s' '/linux-x64/proton-drive$' ;;
-    drive:aarch64)   printf '%s' '/linux-arm64/proton-drive$' ;;
+    drivecli:x86_64)  printf '%s' '/linux-x64/proton-drive$' ;;
+    drivecli:aarch64) printf '%s' '/linux-arm64/proton-drive$' ;;
     passcli:x86_64)  printf '%s' 'linux-x86_64([^/]*)?$' ;;
     passcli:aarch64) printf '%s' 'linux-aarch64([^/]*)?$' ;;
     *) return 1 ;;
+  esac
+}
+
+# The name "drive" is reserved for the Proton Drive DESKTOP app (not released for
+# Linux yet).  It never silently maps to the command-line tool.
+check_reserved_tool() {
+  case "${1,,}" in
+    drive|drive-app|proton-drive-app)
+      die "'drive' is reserved for the Proton Drive desktop app, which Proton has not released for Linux yet. For the command-line tool use --drive-cli (key: drivecli)." ;;
   esac
 }
 
@@ -349,12 +404,29 @@ canon_tool() {
     auth|authenticator|proton-authenticator) printf authenticator ;;
     meet|protonmeet|proton-meet)         printf meet ;;
     lumo|lumo-desktop)                   printf lumo ;;
+    lumo-code|lumocode)                  printf lumocode ;;
     bridge|mail-bridge|protonmail-bridge) printf bridge ;;
-    drive|drive-cli|drivecli|proton-drive) printf drive ;;
-    pass-cli|passcli|pass_cli)           printf passcli ;;
+    drive-cli|drivecli|proton-drive-cli) printf drivecli ;;
+    pass-cli|passcli|pass_cli|proton-pass-cli) printf passcli ;;
     *) return 1 ;;
   esac
 }
+
+# --config key  ->  the variable it sets.  Only these keys exist.
+declare -A CONFIG_VARS=(
+  [vpn.dns]=NEXTDNS_IPS                       [vpn.tray-servers]=VPN_TRAY_SERVERS
+  [vpn.disable-telemetry]=VPN_DISABLE_TELEMETRY
+  [bridge.disable-telemetry]=BRIDGE_DISABLE_TELEMETRY
+  [bridge.disable-autoupdate]=BRIDGE_DISABLE_AUTOUPDATE
+  [passcli.disable-telemetry]=PASSCLI_DISABLE_TELEMETRY
+  [passcli.key-provider]=PASSCLI_KEY_PROVIDER [passcli.default-vault]=PASSCLI_DEFAULT_VAULT
+  [passcli.default-format]=PASSCLI_DEFAULT_FORMAT [passcli.log-level]=PASSCLI_LOG_LEVEL
+  [lumocode.harden-dir]=LUMOCODE_HARDEN_DIR   [lumocode.model]=LUMOCODE_MODEL
+  [lumocode.mouse-selection]=LUMOCODE_MOUSE_SELECTION
+  [autostart]=AUTOSTART_TOOLS
+)
+CONFIG_BOOL_VARS=(VPN_DISABLE_TELEMETRY BRIDGE_DISABLE_TELEMETRY BRIDGE_DISABLE_AUTOUPDATE
+                  PASSCLI_DISABLE_TELEMETRY LUMOCODE_HARDEN_DIR)
 
 
 ##################################################################################
@@ -369,26 +441,32 @@ Tool selection (see the Overview at the top of the script):
       --light-tools a,b         replace the tools installed by "light"
       --full-tools a,b          replace the tools installed by "full"
       --vpn --mail --pass --authenticator --meet --lumo --bridge
-      --drive-cli --pass-cli    add the tool to the selection
+      --lumo-code               Lumo Code terminal agent (asks y/N first)
+      --drive-cli --pass-cli    the two command-line tools
       --all                     every tool, including bridge
       --tools a,b,c             same as the flags above, as a comma list
       --except a,b              remove tools from the selection
-  Tool keys: vpn mail pass authenticator meet lumo drive passcli bridge
+  Tool keys: vpn mail pass authenticator meet lumo lumocode drivecli passcli bridge
+  (--drive is reserved for the future Proton Drive desktop app)
 
 Modes:
       --update                  update ONLY tools that are installed (ignores
                                 --setup-type; tool flags / --except narrow it)
+      --configure               apply the configuration to installed tools only
       --status                  show installed vs latest versions; change nothing
       --verify-setup            run the verification checks only
-      --vpn-config              only apply the Proton VPN settings (below)
       --diagnose                time every external step to find what hangs
       --force                   reinstall even if the version is current
       --dry-run                 resolve versions/URLs only; change nothing
       --skip-install            download and verify, but do not install
 
-Proton VPN settings (applied after install or with --vpn-config):
-      --nextdns-ips A,B         Custom DNS inside the VPN (IPv4), NetShield off
-      --vpn-tray-servers a,b,c  server names for the tray right-click menu
+Configuration (all optional; see the Overview for keys and defaults):
+      --config KEY=VALUE        repeatable, for example
+                                  --config bridge.disable-autoupdate=no
+                                  --config autostart=vpn,pass
+      --nextdns-ips A,B         shortcut for --config vpn.dns=A,B
+      --vpn-tray-servers a,b,c  shortcut for --config vpn.tray-servers=a,b,c
+      --vpn-config              same as --configure --vpn
 
 Environment (all optional; auto-detected):
   -d, --desktop NAME            kde|gnome|...
@@ -422,9 +500,19 @@ add_tool_list() {   # add_tool_list "a,b,c" ARRAYNAME
   read -r -a _items <<<"${list//,/ }"
   for item in "${_items[@]}"; do
     [[ -n "$item" ]] || continue
+    check_reserved_tool "$item"
     canon="$(canon_tool "$item")" || die "Unknown tool '$item' (valid: ${ALL_TOOLS[*]})"
     dest_list+=("$canon")
   done
+}
+
+# --config key=value : sets the variable behind the key (fixed table, no eval).
+set_config_pair() {
+  local pair="$1" key val
+  [[ "$pair" == *=* ]] || die "--config needs key=value (valid keys: ${!CONFIG_VARS[*]})"
+  key="${pair%%=*}"; val="${pair#*=}"
+  [[ -n "${CONFIG_VARS[$key]:-}" ]] || die "Unknown config key '$key' (valid: ${!CONFIG_VARS[*]})"
+  printf -v "${CONFIG_VARS[$key]}" '%s' "$val"
 }
 
 parse_args() {
@@ -446,13 +534,16 @@ parse_args() {
       --update)       UPDATE_MODE=1; shift; continue ;;
       --status)       STATUS_MODE=1; shift; continue ;;
       --verify-setup) VERIFY_ONLY=1; shift; continue ;;
-      --vpn-config)   VPN_CONFIG_ONLY=1; shift; continue ;;
+      --configure)    CONFIGURE_ONLY=1; shift; continue ;;
+      --vpn-config)   CONFIGURE_ONLY=1; EXPLICIT_TOOLS+=(vpn); shift; continue ;;
+      --drive|--drive-app)
+        check_reserved_tool "${1#--}" ;;
       --diagnose)     DIAGNOSE=1; shift; continue ;;
       --unattended)   UNATTENDED=1; shift; continue ;;
       --debug)        DEBUG=1; shift; continue ;;
       --all)          ALL_FLAG=1; shift; continue ;;
       --vpn|--mail|--pass|--authenticator|--auth|--meet|--lumo|--bridge|\
-      --drive|--drive-cli|--pass-cli|--passcli)
+      --lumo-code|--lumocode|--drive-cli|--drivecli|--pass-cli|--passcli)
         EXPLICIT_TOOLS+=("$(canon_tool "${1#--}")"); shift; continue ;;
     esac
     # --- options with a value ---
@@ -462,7 +553,7 @@ parse_args() {
       -t|--setup-type|-d|--desktop|--filename-timestamp|--real-user|--home-dir|\
       --script-data-dir|--sysupdate-code-base-dir|--channel|--min-rollout|\
       --min-age-days|--vpn-key-fingerprint|--mailto-handler|--ntfy-url|\
-      --tools|--except|--light-tools|--full-tools|--nextdns-ips|--vpn-tray-servers) ;;
+      --tools|--except|--light-tools|--full-tools|--nextdns-ips|--vpn-tray-servers|--config) ;;
       *) die "Unknown option: $1 (see --help)" ;;
     esac
     (($# >= 2)) || die "Option $1 needs a value (see --help)"
@@ -480,6 +571,7 @@ parse_args() {
       --vpn-key-fingerprint)      VPN_KEY_FINGERPRINT="$2" ;;
       --mailto-handler)           MAILTO_HANDLER="$2" ;;
       --ntfy-url)                 NTFY_URL="$2" ;;
+      --config)                   set_config_pair "$2" ;;
       --light-tools)              LIGHT_TOOLS="$2" ;;
       --full-tools)               FULL_TOOLS="$2" ;;
       --nextdns-ips)              NEXTDNS_IPS="$2" ;;
@@ -504,17 +596,18 @@ compute_selection() {
     read -r -a _p <<<"${1//,/ }"
     for item in "${_p[@]}"; do
       [[ -n "$item" ]] || continue
+      check_reserved_tool "$item"
       canon="$(canon_tool "$item")" || die "Unknown tool '$item' in a preset list (valid: ${ALL_TOOLS[*]})"
       sel[$canon]=1
     done
   }
 
-  if ((UPDATE_MODE || STATUS_MODE || VERIFY_ONLY)); then
+  if ((UPDATE_MODE || STATUS_MODE || VERIFY_ONLY || CONFIGURE_ONLY)); then
     # These modes only LOOK at tools that already exist, so a preset would just
     # hide installed tools from them.  Start from everything; explicit tool flags
     # (and --except) narrow it down.  A calling script that always passes
     # --setup-type therefore still updates every installed tool.
-    ((SETUP_TYPE_GIVEN)) && log_info "--setup-type is ignored in update/status/verify mode (all installed tools are considered)"
+    ((SETUP_TYPE_GIVEN)) && log_info "--setup-type is ignored in update/status/verify/configure mode (all installed tools are considered)"
     if ((${#EXPLICIT_TOOLS[@]} == 0 || ALL_FLAG)); then
       for t in "${ALL_TOOLS[@]}"; do sel[$t]=1; done
     fi
@@ -574,6 +667,7 @@ resolve_settings() {
   [[ -z "$MAILTO_HANDLER" || "$MAILTO_HANDLER" =~ ^[A-Za-z0-9._-]+\.desktop$ ]] || die "--mailto-handler must look like org.mozilla.Thunderbird.desktop"
   [[ -z "$NTFY_URL" || "$NTFY_URL" =~ ^https://[^[:space:]]+$ ]] || die "--ntfy-url must be an https URL"
   validate_vpn_settings
+  validate_config
 
   # --status is "--update --dry-run" with a table at the end.
   if ((STATUS_MODE)); then UPDATE_MODE=1; DRY_RUN=1; fi
@@ -598,6 +692,7 @@ resolve_settings() {
     # <root>/linux/security/ (the intended location), so it works from any
     # working directory and with relative invocations such as
     # `bash linux/security/proton_ag.sh`.  Otherwise fall back to the standard path.
+    TOOL_BIN_PATH[lumocode]="$HOME_DIR/.local/bin/lumo"
     if [[ -z "$SYSUPDATE_CODE_BASE_DIR" ]]; then
       local here; here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
       if [[ "$here" == */linux/security ]]; then SYSUPDATE_CODE_BASE_DIR="${here%/linux/security}"
@@ -620,6 +715,42 @@ resolve_settings() {
   MANIFEST_DIR="$PROTON_CURRENT_DOWNLOAD_DIR/manifests"
   GETTER_DIR="${SYSUPDATE_CODE_BASE_DIR:-}/linux/commong"
 }
+
+# Normalise and validate every configuration value (booleans, enumerations, lists).
+normalise_bool() {   # normalise_bool VARNAME : yes/no/true/false/on/off/1/0 -> 1 or 0
+  local -n _v="$1"
+  case "${_v,,}" in
+    1|yes|y|true|on)  _v=1 ;;
+    0|no|n|false|off) _v=0 ;;
+    *) die "'${_v}' is not a valid yes/no value for $1" ;;
+  esac
+}
+validate_config() {
+  local v t item
+  for v in "${CONFIG_BOOL_VARS[@]}"; do normalise_bool "$v"; done
+  case "${PASSCLI_KEY_PROVIDER,,}" in ""|keyring|fs|kernel|env) PASSCLI_KEY_PROVIDER="${PASSCLI_KEY_PROVIDER,,}" ;;
+    *) die "passcli.key-provider must be keyring, fs, kernel or env" ;; esac
+  case "${PASSCLI_DEFAULT_FORMAT,,}" in ""|human|json) PASSCLI_DEFAULT_FORMAT="${PASSCLI_DEFAULT_FORMAT,,}" ;;
+    *) die "passcli.default-format must be human or json" ;; esac
+  case "${PASSCLI_LOG_LEVEL,,}" in ""|trace|debug|info|warn|error|off) PASSCLI_LOG_LEVEL="${PASSCLI_LOG_LEVEL,,}" ;;
+    *) die "passcli.log-level must be trace, debug, info, warn, error or off" ;; esac
+  [[ "$LUMOCODE_MOUSE_SELECTION" == "" || "$LUMOCODE_MOUSE_SELECTION" == classic ]] \
+    || die "lumocode.mouse-selection must be 'classic' (or empty)"
+  [[ -z "$LUMOCODE_MODEL" || "$LUMOCODE_MODEL" =~ ^[A-Za-z0-9._:/-]+$ ]] || die "lumocode.model contains unexpected characters"
+  [[ -z "$PASSCLI_DEFAULT_VAULT" || "$PASSCLI_DEFAULT_VAULT" =~ ^[^[:cntrl:]]+$ ]] || die "passcli.default-vault contains control characters"
+  # autostart: only tools that have a desktop launcher
+  AUTOSTART_LIST=()
+  if [[ -n "$AUTOSTART_TOOLS" ]]; then
+    read -r -a _a <<<"${AUTOSTART_TOOLS//,/ }"
+    for item in "${_a[@]}"; do
+      check_reserved_tool "$item"
+      t="$(canon_tool "$item")" || die "autostart: unknown tool '$item'"
+      case "$t" in vpn|mail|pass|authenticator|meet|lumo|bridge) AUTOSTART_LIST+=("$t") ;;
+        *) die "autostart: '$t' has no desktop launcher (valid: vpn mail pass authenticator meet lumo bridge)" ;; esac
+    done
+  fi
+}
+declare -a AUTOSTART_LIST=()
 
 # Normalised VPN settings (filled by validate_vpn_settings).
 declare -a VPN_DNS_LIST=() VPN_TRAY_LIST=()
@@ -950,7 +1081,7 @@ INSTALLED_NAME=""; INSTALLED_VERSION=""
 installed_info() {
   local key="$1" re="${TOOL_PKG_RE[$1]:-}" n v lc learned
   INSTALLED_NAME=""; INSTALLED_VERSION=""
-  if [[ "${TOOL_KIND[$key]}" == bin ]]; then bin_installed_info "$key"; return; fi
+  if [[ "${TOOL_KIND[$key]}" == bin || "${TOOL_KIND[$key]}" == script ]]; then bin_installed_info "$key"; return; fi
   [[ -n "$RPM_INVENTORY" ]] || refresh_inventory
   learned="$(awk -v k="$key" '$1==k {print $2}' "$PROTON_STATE_DIR/pkgnames" 2>/dev/null)"
   while IFS=$'\t' read -r n v; do
@@ -970,9 +1101,9 @@ installed_info() {
 # installs the binary.  A binary installed by hand is asked for its version, but
 # never by the root timer (it does not execute a program just to read a number).
 bin_installed_info() {
-  local key="$1" path="${TOOL_BIN_PATH[$1]}" v=""
+  local key="$1" path="${TOOL_BIN_PATH[$1]:-}" v=""
   INSTALLED_NAME=""; INSTALLED_VERSION=""
-  [[ -x "$path" ]] || return 1
+  [[ -n "$path" && -x "$path" ]] || return 1
   INSTALLED_NAME="$path"
   [[ -r "$PROTON_STATE_DIR/bin_$key.version" ]] && v="$(head -n1 "$PROTON_STATE_DIR/bin_$key.version")"
   if [[ -z "$v" && "$(id -u)" -ne 0 ]]; then
@@ -1203,6 +1334,7 @@ run_diagnose() {
       probe "manifest $t: ${url#https://proton.me/download/}" 20 curl -sS -o /dev/null --fail --max-time 15 "$url"
     done < <(manifest_urls_for "$t")
   done
+  tool_selected lumocode && probe "Lumo Code installer URL" 20 curl -sS -o /dev/null --fail --max-time 15 "$LUMOCODE_INSTALLER_URL"
   probe "rpm -E %fedora" 20 rpm -E %fedora
   scratch="$(make_scratch)"
   probe "rpm scratch database (init)" 20 rpm --dbpath "$scratch" --initdb
@@ -1219,6 +1351,29 @@ run_diagnose() {
   if [[ -n "$busy" ]]; then log_warn "package-management processes running right now (dnf waits for these):"; printf '%s\n' "$busy"
   else log_success "no other package manager is running"; fi
   log_info "If every line above is ok, run the script with --debug and read <log dir>/xtrace.log, or while it is stuck run:  ps -ef --forest | grep -B2 -A6 proton_ag"
+}
+
+# ---- asking the user -----------------------------------------------------------
+# ask_confirm "question text"
+#   returns 0 = yes, 1 = no (or just Enter), 2 = no terminal to ask on,
+#   3 = the extra key named in ASK_EXTRA was typed (used for "v = view first").
+# The question is written to, and the answer read from, the controlling terminal
+# (/dev/tty), so it works even when the script's output is piped through tee.
+# There is deliberately no "assume yes" switch: it needs a person typing "y".
+ASK_EXTRA=""
+ask_confirm() {
+  local ans
+  ( : </dev/tty ) 2>/dev/null || return 2
+  while true; do
+    printf '%s' "$1" >/dev/tty
+    IFS= read -r ans </dev/tty || return 1
+    case "${ans,,}" in
+      y|yes)  return 0 ;;
+      n|no|"") return 1 ;;
+    esac
+    [[ -n "$ASK_EXTRA" && "${ans,,}" == "$ASK_EXTRA" ]] && return 3
+    printf 'Please type y or n.\n' >/dev/tty
+  done
 }
 
 
@@ -1240,7 +1395,10 @@ backup_existing_state() {
            "${HOME_DIR:-/nonexistent}/.var/app/org.bleachbit.BleachBit/config/bleachbit/cleaners/proton_ag.xml" \
            "${HOME_DIR:-/nonexistent}/.config/mimeapps.list" \
            "${HOME_DIR:-/nonexistent}/.config/Proton/VPN/settings.json" \
-           "${HOME_DIR:-/nonexistent}/.config/Proton/VPN/app-config.json"; do
+           "${HOME_DIR:-/nonexistent}/.config/Proton/VPN/app-config.json" \
+           "${HOME_DIR:-/nonexistent}/.config/environment.d/60-proton-pass-cli.conf" \
+           "${HOME_DIR:-/nonexistent}/.lumo/config.json" \
+           "${HOME_DIR:-/nonexistent}/.config/me.proton.lumo-app/settings.json"; do
     # cp -a keeps modes/timestamps; --parents keeps the original directory layout
     # so files with the same name from different places cannot collide.
     if cp -a --parents -- "$f" "$PROTON_CURRENT_BACKUP_DIR/" 2>/dev/null; then
@@ -1565,13 +1723,14 @@ install_tool() {   # install_tool KEY  (called through run_step)
   case "${TOOL_KIND[$1]}" in
     repo) install_proton_vpn ;;
     bin)  install_binary_tool "$1" ;;
+    script) install_lumocode ;;
     *)    install_manifest_tool "$1" ;;
   esac
 }
 
 
 ##################################################################################
-# Setup: single-binary tools (drive passcli)
+# Setup: single-binary tools (drivecli passcli)
 ##################################################################################
 # Proton publishes these as one executable plus a digest in a manifest; there is no
 # package.  The binary is verified, scanned and installed root-owned into
@@ -1636,7 +1795,7 @@ install_binary_tool() {
     else log_warn "$name reports version '${got:-?}' (expected $version)"; fi
   fi
   case "$key" in
-    drive)   log_info "Drive CLI: sign in once with:  proton-drive auth login   (opens a browser)" ;;
+    drivecli) log_info "Drive CLI: sign in once with:  proton-drive auth login   (opens a browser)" ;;
     passcli) log_info "Pass CLI: sign in once with:  pass-cli login   (opens a browser)" ;;
   esac
 }
@@ -1904,6 +2063,275 @@ UNIT
 
 
 ##################################################################################
+# Setup: Lumo Code (Proton's installer script, behind a typed confirmation)
+##################################################################################
+# Lumo Code is only distributed through an installer script that Proton publishes
+# (the official command is `curl ... | sh`).  This function does NOT pipe it into
+# a shell.  Instead it:
+#   1. explains what is about to happen and asks for a typed "y" (default: no;
+#      "v" shows the installer first);
+#   2. downloads the installer to the run's download directory (kept, like every
+#      other download), scans it with ClamAV and prints its SHA-256;
+#   3. runs it as the normal user (no root, installs into ~/.local/bin);
+#   4. checks that `lumo --version` works.
+# The installer itself downloads the build for this CPU and verifies its checksum.
+# Updates use Lumo Code's own `lumo update`.  The prompt needs a terminal: without
+# one (cron, systemd, a pipe with no tty) nothing is installed.
+lumocode_latest_version() {   # prints the version from release.txt, or nothing
+  local rf="$MANIFEST_DIR/lumocode_release.txt"
+  FETCH_RETRIES=1 fetch "$LUMOCODE_RELEASE_URL" "$rf" 30 || return 0
+  awk '$1 == "version" { print $2; exit }' "$rf" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
+}
+
+install_lumocode() {
+  local name="${TOOL_NAME[lumocode]}" bin="${TOOL_BIN_PATH[lumocode]}" dir inst_ver inst_name latest state
+  local installer sha size rc
+  dir="$(dirname "$bin")"
+
+  if ((UNATTENDED)); then LAST_OK_DETAIL="~$name (user-level tool; the root timer does not touch it)"; return 0; fi
+  installed_info lumocode; inst_ver="$INSTALLED_VERSION"; inst_name="$INSTALLED_NAME"
+  if ((UPDATE_MODE && ! STATUS_MODE)) && [[ -z "$inst_name" ]]; then
+    log_info "$name: not installed; skipping (--update only touches installed tools)"
+    record_status lumocode "" "" "not installed"; LAST_OK_DETAIL="~$name"; return 0
+  fi
+
+  latest="$(lumocode_latest_version)"
+  log_info "latest $name: ${latest:-unknown}   installed: ${inst_ver:-none}"
+  if [[ -n "$inst_name" && -n "$latest" ]] && version_ge "$inst_ver" "$latest" && ((!FORCE)); then
+    record_status lumocode "$inst_ver" "$latest" "up to date"
+    LAST_OK_DETAIL="$name $inst_ver (already current)"; log_success "$name $inst_ver is already current"; return 0
+  fi
+  if [[ -n "$inst_name" ]]; then state="update available"; else state="not installed"; fi
+  record_status lumocode "$inst_ver" "${latest:-?}" "$state"
+  if ((DRY_RUN)); then LAST_OK_DETAIL="$name ${latest:-?} ($state; dry-run, nothing downloaded)"; return 0; fi
+
+  # --- already installed: use Lumo Code's own updater (it verifies its download) ---
+  if [[ -n "$inst_name" ]]; then
+    log_info "$name: running its own updater (lumo update)"
+    if timeout 600 "$bin" update 2>&1 | tee -a "$LOG_FILE"; [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
+      installed_info lumocode
+      LAST_OK_DETAIL="$name $inst_ver -> ${INSTALLED_VERSION:-?}"; return 0
+    fi
+    fail "'lumo update' failed; run it by hand to see the prompt: $bin update"; return 1
+  fi
+
+  # --- fresh install: warn, then ask ---
+  log_step "Lumo Code: confirmation required"
+  log_warn "Lumo Code is a terminal AI agent from Proton. Read this before continuing:"
+  log_warn "  * Proton ships it only as an installer SCRIPT ($LUMOCODE_INSTALLER_URL)."
+  log_warn "    The script itself is not signed; it downloads a build for this CPU and checks its SHA-256."
+  log_warn "  * This script will NOT pipe it into a shell: it downloads it first, scans it with ClamAV,"
+  log_warn "    shows its SHA-256, and runs it as $REAL_USER (no root) to install 'lumo' into $dir."
+  log_warn "  * Lumo Code can read and write files and run commands inside the folder you start it in."
+  log_warn "    It asks before acting unless you change its permission mode."
+  log_warn "  * It needs a Proton plan with the Lumo API, or your own API key for another provider."
+  log_warn "    With another provider your prompts leave Proton's encryption (turn on its privacy mode)."
+  log_warn "  * Session history is kept as plain text in ~/.lumo (this script makes the folder private)."
+  installer="$PROTON_CURRENT_DOWNLOAD_DIR/lumo-code-install.sh"
+  fetch "$LUMOCODE_INSTALLER_URL" "$installer" 120 || { fail "could not download the installer ($(curl_rc_text "$FETCH_RC"))"; return 1; }
+  size="$(stat -c %s "$installer")"; sha="$(sha256sum "$installer" | cut -d' ' -f1)"
+  [[ "$(head -c2 "$installer")" == '#!' ]] || { fail "the downloaded installer does not start with a shebang; not running it"; return 1; }
+  ((size < 400000)) || { fail "the installer is unexpectedly large ($size bytes); not running it"; return 1; }
+  scan_file "$installer" || return 1
+  log_info "installer saved as $installer ($size bytes)"
+  log_info "installer SHA-256: $sha"
+
+  ASK_EXTRA=v
+  while true; do
+    ask_confirm "Install Lumo Code now? [y/N, v = view the installer first] "; rc=$?
+    case $rc in
+      0) break ;;
+      3) "${PAGER:-less}" "$installer" </dev/tty >/dev/tty 2>&1 || cat "$installer" ;;
+      2) ASK_EXTRA=""; fail "installing Lumo Code needs a typed confirmation, but no terminal is available. Run this script from a terminal; nothing was installed."; return 1 ;;
+      *) ASK_EXTRA=""; log_info "Lumo Code not installed (you answered no)."; LAST_OK_DETAIL="~$name (declined)"; return 0 ;;
+    esac
+  done
+  ASK_EXTRA=""
+  log_info "confirmed by the user"
+
+  if ((SKIP_INSTALL)); then LAST_OK_DETAIL="$name installer downloaded and checked (skip-install): $installer"; return 0; fi
+  mkdir -p "$dir"
+  run_logged "Lumo Code installer" 900 env LUMO_INSTALL_DIR="$dir" sh "$installer" \
+    || { fail "the Lumo Code installer failed (see the log)"; return 1; }
+  [[ -x "$bin" ]] || { fail "$bin does not exist after the installer finished"; return 1; }
+  installed_info lumocode
+  LAST_OK_DETAIL="$name ${INSTALLED_VERSION:-installed}"
+  record_status lumocode "" "${INSTALLED_VERSION:-?}" "ok"
+  log_success "$name installed: ${INSTALLED_VERSION:-version unknown}"
+  case ":$PATH:" in *":$dir:"*) ;; *) log_warn "$dir is not on PATH; add it to your shell profile (for example: export PATH=\"$dir:\$PATH\")" ;; esac
+  log_info "Lumo Code: start it inside a project folder with:  lumo   (sign-in happens in the browser on first run)"
+}
+
+
+##################################################################################
+# Configuration of installed tools
+##################################################################################
+# Each function configures ONE tool, changes only what is listed in the Overview,
+# does nothing for empty settings, and can be re-run any number of times.  Which
+# tools are configured: after an install, the tools just installed; with
+# --configure, every installed tool in the selection.
+
+# ---- Proton Mail Bridge: telemetry heartbeat + self-updater -------------------
+# Bridge keeps its settings in an encrypted vault, so they cannot be edited as a
+# file; its own command-line mode is used instead (`bridge --cli`, commands
+# "telemetry disable" and "updates autoupdates disable").  Bridge must not be
+# running while it is used.  Its self-updater would download builds and start them
+# instead of the installed RPM, bypassing the verification done here.
+configure_bridge() {
+  local bin cmds="" out rc
+  ((BRIDGE_DISABLE_TELEMETRY || BRIDGE_DISABLE_AUTOUPDATE)) || { log_info "Bridge: no settings requested"; return 0; }
+  bin="$(command -v protonmail-bridge 2>/dev/null || command -v bridge 2>/dev/null || true)"
+  [[ -n "$bin" ]] || { log_warn "Bridge: launcher not found; settings not applied"; return 0; }
+  if ((DRY_RUN)); then log_info "dry-run: would run '$bin --cli' with telemetry=$BRIDGE_DISABLE_TELEMETRY autoupdate-off=$BRIDGE_DISABLE_AUTOUPDATE"; return 0; fi
+  if pgrep -u "$(id -u)" -x 'bridge|bridge-gui|protonmail-bridge' >/dev/null 2>&1; then
+    log_warn "Bridge is running; quit it, then run:  proton_ag.sh --configure --bridge"; return 0
+  fi
+  ((BRIDGE_DISABLE_TELEMETRY))  && cmds+=$'telemetry disable\n'
+  ((BRIDGE_DISABLE_AUTOUPDATE)) && cmds+=$'updates autoupdates disable\n'
+  cmds+=$'exit\n'
+  log_step "Proton Mail Bridge settings"
+  out="$(printf '%s' "$cmds" | timeout 90 "$bin" --cli 2>&1)"; rc=$?
+  _to_log "bridge --cli output: $(tr '\n' ' ' <<<"$out" | head -c 600)"
+  if ((rc == 124)); then log_warn "Bridge: its command-line mode did not answer in 90 s; set the options by hand: run '$bin --cli' and type: telemetry disable / updates autoupdates disable"; return 0; fi
+  if grep -qiE 'unknown command|invalid|error' <<<"$out"; then
+    log_warn "Bridge: the command-line mode reported a problem (see the log). Set by hand in '$bin --cli': telemetry disable, updates autoupdates disable"
+  else
+    log_success "Bridge: telemetry disabled=$BRIDGE_DISABLE_TELEMETRY, automatic updates off=$BRIDGE_DISABLE_AUTOUPDATE (verify: '$bin --cli', then 'telemetry' / 'updates')"
+  fi
+  return 0
+}
+
+# ---- Proton Pass CLI: environment + persistent settings -----------------------
+# Environment variables go into a systemd user-environment drop-in
+# (~/.config/environment.d), which every program started from the desktop session
+# inherits (shells, terminals, scripts).  They take effect at the next login.
+passcli_env_file() { printf '%s' "${XDG_CONFIG_HOME:-$HOME_DIR/.config}/environment.d/60-proton-pass-cli.conf"; }
+
+configure_passcli() {
+  local f bin="${TOOL_BIN_PATH[passcli]}" content="" rc
+  f="$(passcli_env_file)"
+  ((PASSCLI_DISABLE_TELEMETRY)) && content+="PROTON_PASS_DISABLE_TELEMETRY=1"$'\n'
+  [[ -n "$PASSCLI_KEY_PROVIDER" ]] && content+="PROTON_PASS_KEY_PROVIDER=$PASSCLI_KEY_PROVIDER"$'\n'
+  [[ -n "$PASSCLI_LOG_LEVEL" ]] && content+="PASS_LOG_LEVEL=$PASSCLI_LOG_LEVEL"$'\n'
+  log_step "Proton Pass CLI settings"
+  if ((DRY_RUN)); then log_info "dry-run: would write $f and apply pass-cli settings"; return 0; fi
+  if [[ -n "$content" ]]; then
+    content="# Written by proton_ag.sh (Proton Pass CLI).  Applies from the next login."$'\n'"$content"
+    if [[ -f "$f" && "$(cat "$f")" == "${content%$'\n'}" ]]; then log_info "$f already up to date"
+    else
+      mkdir -p "$(dirname "$f")" && printf '%s' "$content" >"$f" && chmod 600 "$f" \
+        && log_success "environment written: $f (applies from the next login)" || { fail "could not write $f"; return 1; }
+    fi
+  elif [[ -f "$f" ]] && grep -q 'Written by proton_ag.sh' "$f"; then
+    rm -f "$f" && log_info "removed $f (no environment settings requested)"
+  fi
+  # Persistent CLI settings (stored by pass-cli itself).
+  if [[ -n "$PASSCLI_DEFAULT_FORMAT" ]]; then
+    run_logged "pass-cli default-format" 60 "$bin" settings set default-format "$PASSCLI_DEFAULT_FORMAT" \
+      && log_success "pass-cli default-format = $PASSCLI_DEFAULT_FORMAT" || log_warn "could not set default-format (try: $bin settings set default-format $PASSCLI_DEFAULT_FORMAT)"
+  fi
+  if [[ -n "$PASSCLI_DEFAULT_VAULT" ]]; then
+    run_logged "pass-cli default-vault" 60 "$bin" settings set default-vault --vault-name "$PASSCLI_DEFAULT_VAULT" \
+      && log_success "pass-cli default-vault = $PASSCLI_DEFAULT_VAULT" \
+      || log_warn "could not set default-vault (needs a signed-in session: run '$bin login', then proton_ag.sh --configure --pass-cli)"
+  fi
+  return 0
+}
+
+# ---- Lumo Code: ~/.lumo ---------------------------------------------------------
+# ~/.lumo holds credentials and plain-text session history, and is created with
+# group/other read permission by Lumo Code itself, so it is made private.
+# config.json is a small documented JSON file ("model", "mouse_selection"); it is
+# created when missing and edited key by key otherwise.
+configure_lumocode() {
+  local dir="$HOME_DIR/.lumo" cfg="$HOME_DIR/.lumo/config.json" rc=0
+  [[ "$LUMOCODE_HARDEN_DIR" == 1 || -n "$LUMOCODE_MODEL" || -n "$LUMOCODE_MOUSE_SELECTION" ]] || { log_info "Lumo Code: no settings requested"; return 0; }
+  log_step "Lumo Code settings"
+  if ((DRY_RUN)); then log_info "dry-run: would configure $dir"; return 0; fi
+  if ((LUMOCODE_HARDEN_DIR)); then
+    mkdir -p "$dir" && chmod 700 "$dir" && log_success "$dir is now private (mode 700)" || { fail "could not restrict $dir"; return 1; }
+  fi
+  if [[ -n "$LUMOCODE_MODEL" || -n "$LUMOCODE_MOUSE_SELECTION" ]]; then
+    mkdir -p "$dir"
+    [[ -f "$cfg" ]] || { printf '{}\n' >"$cfg" && chmod 600 "$cfg"; }
+    json_edit "$cfg" '(if $m != "" then .model = $m else . end) | (if $ms != "" then .mouse_selection = $ms else . end)' \
+      --arg m "$LUMOCODE_MODEL" --arg ms "$LUMOCODE_MOUSE_SELECTION"
+    case "$JSON_EDIT_RESULT" in
+      changed)   log_success "$cfg updated (model=${LUMOCODE_MODEL:-unchanged}, mouse_selection=${LUMOCODE_MOUSE_SELECTION:-unchanged})" ;;
+      unchanged) log_info "$cfg already up to date" ;;
+      malformed) fail "$cfg is not valid JSON; left untouched"; rc=1 ;;
+      *)         fail "could not update $cfg"; rc=1 ;;
+    esac
+  fi
+  return "$rc"
+}
+
+# ---- Autostart at login (any tool with a desktop launcher) ----------------------
+# Writes a copy of the tool's own launcher into ~/.config/autostart (the XDG
+# standard honoured by Plasma and GNOME).  Entries created here are recorded, and
+# removed again when a tool is dropped from the list, so the list is always the
+# complete truth.  Nothing else in the autostart folder is touched.
+# True when there is something to do: a requested list, or earlier entries to remove.
+autostart_needed() { ((${#AUTOSTART_LIST[@]})) || [[ -s "$PROTON_STATE_DIR/autostart.list" ]]; }
+
+configure_autostart() {
+  local dir="${XDG_CONFIG_HOME:-$HOME_DIR/.config}/autostart" st="$PROTON_STATE_DIR/autostart.list" f t d id
+  ((DRY_RUN)) && { log_info "dry-run: autostart would be set to: ${AUTOSTART_LIST[*]:-none}"; return 0; }
+  # Reset: remove what an earlier run created.
+  if [[ -r "$st" ]]; then while IFS= read -r f; do [[ -n "$f" && "$f" == "$dir/"* ]] && rm -f -- "$f"; done <"$st"; fi
+  : >"$st"
+  ((${#AUTOSTART_LIST[@]})) || { log_info "autostart: none requested"; return 0; }
+  log_step "Autostart at login"
+  mkdir -p "$dir"
+  for t in "${AUTOSTART_LIST[@]}"; do
+    installed_info "$t" || { log_warn "autostart: ${TOOL_NAME[$t]} is not installed; skipped"; continue; }
+    local -a pk=("$INSTALLED_NAME"); [[ "$t" == vpn ]] && pk+=(proton-vpn-gtk-app)
+    d="$(rpm -ql "${pk[@]}" 2>/dev/null | grep -E '/applications/.*\.desktop$' | head -n1)"
+    [[ -f "$d" ]] || { log_warn "autostart: no desktop launcher found for ${TOOL_NAME[$t]}"; continue; }
+    id="$(basename "$d")"
+    if cp -f -- "$d" "$dir/$id" && chmod 644 "$dir/$id"; then
+      grep -q '^X-GNOME-Autostart-enabled=' "$dir/$id" || printf 'X-GNOME-Autostart-enabled=true\n' >>"$dir/$id"
+      printf '%s\n' "$dir/$id" >>"$st"; log_success "autostart: ${TOOL_NAME[$t]} ($id)"
+    fi
+  done
+  return 0
+}
+
+# ---- Lumo Desktop: read-only audit ----------------------------------------------
+# Lumo Desktop keeps per-account switches for file access, write access and shell
+# commands in ~/.config/me.proton.lumo-app/accounts/<id>/settings.json.  Proton
+# documents the files but not the key names, so nothing is changed automatically.
+# The audit prints every setting whose name mentions shell, write, root, startup
+# or launch, and warns when one of them is true.
+audit_lumo_desktop() {
+  local base="${XDG_CONFIG_HOME:-$HOME_DIR/.config}/me.proton.lumo-app" f out hot
+  [[ -d "$base" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  shopt -s nullglob
+  for f in "$base/settings.json" "$base"/accounts/*/settings.json; do
+    [[ -f "$f" ]] || continue
+    out="$(jq -c 'with_entries(select(.key | test("shell|write|root|filesystem|startup|launch"; "i")))' "$f" 2>/dev/null)" || continue
+    [[ -n "$out" && "$out" != "{}" ]] || continue
+    log_info "Lumo Desktop audit: ${f#"$HOME_DIR"/}: $out"
+    hot="$(jq -r 'to_entries[] | select((.key | test("shell|write"; "i")) and .value == true) | .key' "$f" 2>/dev/null | tr '\n' ' ')"
+    [[ -z "$hot" ]] || log_warn "Lumo Desktop: enabled in ${f##*/}: $hot- shell commands run WITHOUT a sandbox. Review: Lumo Desktop -> Settings -> Connectors / Desktop."
+  done
+  shopt -u nullglob
+}
+
+# One entry point: configure_tool KEY (called through run_step).
+configure_tool() {
+  case "$1" in
+    vpn)      configure_vpn_settings ;;
+    bridge)   configure_bridge ;;
+    passcli)  configure_passcli ;;
+    lumocode) configure_lumocode ;;
+    *)        return 0 ;;
+  esac
+}
+
+
+##################################################################################
 # Verification
 ##################################################################################
 # vcheck_ok / vcheck_bad record one verification result.  A bad result is also
@@ -1918,21 +2346,31 @@ run_verification() {
   for key in "${SELECTED_TOOLS[@]}"; do
     name="${TOOL_NAME[$key]}"
     if ! installed_info "$key"; then
-      if ((UPDATE_MODE || VERIFY_ONLY)); then log_info "verify: $name is not installed (skipped)"
+      # Not installed is only an error when an install was expected and nothing has
+      # explained it: a tool the user declined, or one that already failed (and was
+      # reported as such), is not reported a second time.
+      if ((UPDATE_MODE || VERIFY_ONLY || CONFIGURE_ONLY)); then log_info "verify: $name is not installed (skipped)"
+      elif [[ " ${SKIPPED[*]} " == *"$name"* ]]; then log_info "verify: $name was skipped"
+      elif grep -qF "$name --" < <(printf '%s\n' "${FAILED[@]}"); then log_info "verify: $name failed to install (see above)"
       else vcheck_bad "$name is not installed"; fi
       continue
     fi
     vcheck_ok "$name installed: $INSTALLED_NAME $INSTALLED_VERSION"
 
     # A desktop launcher should exist for every GUI tool.
-    desktop="$(rpm -ql "$INSTALLED_NAME" 2>/dev/null | grep -cE '/applications/.*\.desktop$')"
-    if [[ "$key" == vpn ]]; then desktop="$(rpm -ql proton-vpn-gtk-app 2>/dev/null | grep -cE '/applications/.*\.desktop$')"; fi
-    ((desktop > 0)) && vcheck_ok "$name has a desktop launcher" || log_warn "verify: $name has no desktop launcher (CLI-only package?)"
+    # Command-line tools (drivecli, passcli, lumocode) have no launcher by design.
+    if [[ "${TOOL_KIND[$key]}" == rpm || "${TOOL_KIND[$key]}" == repo ]]; then
+      desktop="$(rpm -ql "$INSTALLED_NAME" 2>/dev/null | grep -cE '/applications/.*\.desktop$')"
+      if [[ "$key" == vpn ]]; then desktop="$(rpm -ql proton-vpn-gtk-app 2>/dev/null | grep -cE '/applications/.*\.desktop$')"; fi
+      ((desktop > 0)) && vcheck_ok "$name has a desktop launcher" || log_warn "verify: $name has no desktop launcher"
+    fi
 
     # rpm -V compares installed files with the package database (modified files,
     # missing files).  Configuration changes are normal, so this only warns.
-    if timeout 180 rpm -V "$INSTALLED_NAME" >/dev/null 2>&1; then vcheck_ok "$name files match the package"
-    else log_warn "verify: rpm -V reports differences for $INSTALLED_NAME (inspect: rpm -V $INSTALLED_NAME)"; fi
+    if [[ "${TOOL_KIND[$key]}" == rpm || "${TOOL_KIND[$key]}" == repo ]]; then
+      if timeout 180 rpm -V "$INSTALLED_NAME" >/dev/null 2>&1; then vcheck_ok "$name files match the package"
+      else log_warn "verify: rpm -V reports differences for $INSTALLED_NAME (inspect: rpm -V $INSTALLED_NAME)"; fi
+    fi
   done
 
   if tool_selected vpn; then
@@ -1948,6 +2386,15 @@ run_verification() {
     fi
   fi
 
+  if ! ((UNATTENDED)); then
+    # Lumo Desktop: report its shell / write permissions (read-only audit).
+    installed_info lumo && audit_lumo_desktop
+    # Lumo Code: the folder with credentials and plain-text history must be private.
+    if tool_selected lumocode && installed_info lumocode && [[ -d "$HOME_DIR/.lumo" ]]; then
+      if [[ "$(stat -c %a "$HOME_DIR/.lumo")" == 700 ]]; then vcheck_ok "the .lumo folder is private (mode 700)"
+      else log_warn "verify: the .lumo folder is readable by others (mode $(stat -c %a "$HOME_DIR/.lumo")); run --configure"; fi
+    fi
+  fi
   if tool_selected vpn && ! ((UNATTENDED)) && installed_info vpn; then
     local sf; sf="$(vpn_config_dir)/settings.json"
     if ((${#VPN_DNS_LIST[@]})) && [[ -f "$sf" ]]; then
@@ -2028,7 +2475,7 @@ main() {
 
   local mode="install"
   ((UPDATE_MODE)) && mode="update"; ((STATUS_MODE)) && mode="status"; ((VERIFY_ONLY)) && mode="verify"
-  ((VPN_CONFIG_ONLY)) && mode="vpn-config"; ((DIAGNOSE)) && mode="diagnose"
+  ((CONFIGURE_ONLY)) && mode="configure"; ((DIAGNOSE)) && mode="diagnose"
   log_info "mode=$mode tools=${SELECTED_TOOLS[*]} user=$REAL_USER desktop=${DESKTOP:-n/a} fedora=$FEDORA_RELEASE_VERSION channel=$CHANNEL min-rollout=$MIN_ROLLOUT min-age=${MIN_AGE_DAYS}d dry-run=$DRY_RUN force=$FORCE"
   log_info "script: $(readlink -f "${BASH_SOURCE[0]}")   code base: ${SYSUPDATE_CODE_BASE_DIR:-n/a}"
   log_info "log directory: $PROTON_CURRENT_LOG_DIR"
@@ -2050,12 +2497,16 @@ main() {
     as_root_logged "dnf install jq" 600 dnf install -y jq || die "Could not install jq"
   fi
 
-  if ((VPN_CONFIG_ONLY)); then
-    SELECTED_TOOLS=(vpn)     # this mode concerns the VPN only (also for verification)
-    # Settings live in the user's home: no sudo, no downloads.
+  if ((CONFIGURE_ONLY)); then
+    # Configuration lives in the user's home: no sudo, no downloads.
     backup_existing_state
-    CURRENT_NAME="Proton VPN settings"
-    if configure_vpn_settings; then SUCCEEDED+=("Proton VPN settings"); else FAILED+=("Proton VPN settings -- ${FAIL_REASON:-see log}"); fi
+    local k
+    for k in "${SELECTED_TOOLS[@]}"; do
+      case "$k" in vpn|bridge|passcli|lumocode) ;; *) continue ;; esac
+      if installed_info "$k"; then run_step "${TOOL_NAME[$k]} configuration" configure_tool "$k"
+      else log_info "${TOOL_NAME[$k]} is not installed; nothing to configure"; fi
+    done
+    autostart_needed && run_step "Autostart" configure_autostart
     run_verification
     summary_and_exit
   fi
@@ -2079,10 +2530,15 @@ main() {
     run_step "${TOOL_NAME[$key]}" install_tool "$key"
   done
 
-  # VPN settings are written after a fresh install or re-run of the installer, not
-  # during --update (an update must not change anybody's settings).
-  if ((! UPDATE_MODE && ! DRY_RUN)) && tool_selected vpn && [[ " ${SUCCEEDED[*]} " == *"Proton VPN"* ]]; then
-    run_step "Proton VPN settings" configure_vpn_settings
+  # Configuration is applied after an install run, not during --update (an update
+  # must not change anybody's settings; use --configure for that).
+  if ((! UPDATE_MODE && ! DRY_RUN && ! UNATTENDED)); then
+    refresh_inventory
+    for key in "${SELECTED_TOOLS[@]}"; do
+      case "$key" in vpn|bridge|passcli|lumocode) ;; *) continue ;; esac
+      installed_info "$key" && run_step "${TOOL_NAME[$key]} configuration" configure_tool "$key"
+    done
+    autostart_needed && run_step "Autostart" configure_autostart
   fi
 
   if ((! DRY_RUN && ! UNATTENDED)); then
@@ -2110,7 +2566,7 @@ summary_and_exit() {
     done
   fi
   if ((${#SKIPPED[@]})); then
-    log_info "Not installed, left alone (${#SKIPPED[@]}): ${SKIPPED[*]}"
+    log_info "Skipped, nothing changed (${#SKIPPED[@]}): ${SKIPPED[*]}"
   fi
   if ((${#FAILED[@]})); then
     log_error "Failed (${#FAILED[@]}):"
@@ -2120,7 +2576,7 @@ summary_and_exit() {
   fi
   log_info "Full log:   $LOG_FILE"
   log_info "Downloads/manifests kept in: $PROTON_CURRENT_DOWNLOAD_DIR"
-  if ((! VERIFY_ONLY && ! STATUS_MODE && ! UPDATE_MODE && ! VPN_CONFIG_ONLY && ! DIAGNOSE && ! DRY_RUN && ! UNATTENDED)); then
+  if ((! VERIFY_ONLY && ! STATUS_MODE && ! UPDATE_MODE && ! CONFIGURE_ONLY && ! DIAGNOSE && ! DRY_RUN && ! UNATTENDED)); then
     log_info "Post-install checklist: Proton VPN telemetry is handled by this script; in Mail, Pass, Authenticator, Meet and Lumo turn off crash reports / usage statistics in each app's Settings."
   fi
 
@@ -2229,13 +2685,13 @@ fi
 #     invoking user's copy, so a script fix reaches the timer on the next manual run.
 #
 # 12. Things deliberately NOT automated
-#     * Proton Drive desktop app: none exists for Linux yet.  Only the official
-#       CLI is installed (drive).  Community GUIs are not installed by this script.
-#     * Lumo Code (a curl | sh installer for a coding CLI) is not used: piping a
-#       download into a shell skips every check above.
-#     * Crash-report / usage-statistics switches of the other apps (Mail, Pass,
-#       Authenticator, Meet, Lumo) live in each app's own settings; only Proton VPN
-#       keeps them in a file, which is why only the VPN is handled (see 15).
+#     * Proton Drive desktop app: none exists for Linux yet (Proton says a full
+#       client with sync is on its way).  The name --drive is RESERVED for it; the
+#       official CLI is --drive-cli.  Community clients are not installed here.
+#     * Crash-report / usage-statistics switches of Mail, Pass, Authenticator, Meet
+#       and Lumo Desktop live in each app's own (undocumented) settings, so they
+#       are not touched; the VPN, Bridge and Pass CLI expose them and are handled
+#       (see 15 and 20).
 #     * Lumo Desktop's Connectors can run shell commands and edit files.  Consider
 #       an OpenSnitch rule per binary and keep each connector tool on "ask".
 #     * The VPN interface is managed by NetworkManager; assign it to a firewalld
@@ -2257,7 +2713,7 @@ fi
 #     per-configuration addresses do.  Pinned entries must be SERVER names (CH#10);
 #     the app's own description of the field says "server names".
 #
-# 16. Single-binary tools (drive, passcli).  Manifests: drive/cli/version.json
+# 16. Single-binary tools (drivecli, passcli).  Manifests: drive/cli/version.json
 #     (Releases[]/File[] with SHA-512) and pass-cli/versions.json (one current
 #     version with SHA-256).  Proton signs neither the manifests nor the binaries,
 #     so trust is TLS to proton.me plus the digest.  The Pass CLI manifest layout
@@ -2280,7 +2736,9 @@ fi
 #     None of these could be proven from the outside, which is why --diagnose
 #     exists: it times each external step and names the one that hangs.
 #
-# 18. Option model.  Presets are replaceable lists (LIGHT_TOOLS, FULL_TOOLS or
+# 18. Option model (names are never shared between tools: --pass is the desktop
+#     app and --pass-cli the CLI; --lumo is Lumo Desktop and --lumo-code the agent;
+#     --drive is reserved, --drive-cli is the CLI).  Presets are replaceable lists (LIGHT_TOOLS, FULL_TOOLS or
 #     --light-tools / --full-tools); tool flags add to an explicit --setup-type
 #     and are the whole selection without one; --update/--status/--verify-setup
 #     ignore the preset and look at everything that is installed.  Bridge is in no
@@ -2288,6 +2746,36 @@ fi
 #
 # 19. Nothing in the download, log or backup directories is ever deleted by this
 #     script.  Each run has its own proton_ag_<timestamp> directory.
+#
+# 20. What can be configured, per tool (researched Dec 2026; "script" = this script
+#     does it, "app" = only inside the application)
+#     Proton VPN      script: custom DNS, NetShield off, tray servers, telemetry and
+#                     crash reports (settings.json / app-config.json).  Kill switch,
+#                     protocol, auto-connect, IPv6 also live there but their value
+#                     encodings are not documented, so they are left to the app.
+#     Mail, Pass, Authenticator, Meet   app: no documented config file (Electron/Tauri
+#                     apps keep settings in the app and on the account).  Only
+#                     autostart at login is handled generically (XDG autostart).
+#     Lumo Desktop    files documented (~/.config/me.proton.lumo-app/: settings.json,
+#                     accounts/<id>/settings.json, connector_state.json) but key
+#                     names are not; read-only audit of its shell/write switches.
+#     Lumo Code       script: ~/.lumo private, config.json "model" and
+#                     "mouse_selection".  Also documented but not set: providers.json,
+#                     permissions, privacy mode (turn on with /privacy or --privacy).
+#     Bridge          script, through its own CLI: telemetry disable, updates
+#                     autoupdates disable.  Ports, split mode, TLS: `bridge --cli`.
+#     Pass CLI        script: PROTON_PASS_DISABLE_TELEMETRY, PROTON_PASS_KEY_PROVIDER
+#                     (keyring | fs | kernel | env; fs/env store the key less safely,
+#                     use them only where no Secret Service exists), PASS_LOG_LEVEL,
+#                     and `pass-cli settings set default-vault|default-format`.
+#     Drive CLI       nothing to configure (no settings; login in the Secret Service).
+#
+# 21. Lumo Code installer: official command is `curl -fsSL <url>/install.sh | sh`.
+#     The script is not signed; it verifies the build it downloads (SHA-256).  Here
+#     it is downloaded first, scanned, hashed, optionally viewed (v), confirmed by a
+#     typed y, and run as the user.  Installation needs a terminal because the
+#     confirmation cannot be given any other way; there is no switch to skip it.
+#     Environment options of the installer: LUMO_VERSION, LUMO_INSTALL_DIR.
 #
 # 14. Version comparison uses `sort -V` after normalising - _ ~ to dots.  Plain
 #     numeric versions (1.9.0 < 1.10.0) compare correctly.  A pre-release suffix
@@ -2327,6 +2815,12 @@ fi
 #  Lumo Desktop download / source (Tauri, GPL-3.0): https://proton.me/lumo/download
 #                                                   https://github.com/ProtonLumo/lumo-desktop
 #  Lumo Desktop launch post:                       https://proton.me/blog/lumo-desktop-features
+#  Lumo Code install / update:                     https://proton.me/support/how-to-install-lumo-code
+#  Lumo Code reference (config, providers, permissions): https://developer.proton.me/lumo-code/guides/get-started
+#                                                  https://developer.proton.me/lumo-code/reference/models-and-providers
+#  Lumo Desktop config files:                      https://github.com/ProtonLumo/lumo-desktop
+#  Pass CLI configuration:                         https://protonpass.github.io/pass-cli/get-started/configuration
+#  Bridge CLI (telemetry / updates commands):      https://github.com/ProtonMail/proton-bridge
 #  Proton Mail Bridge, RPM install and verification:
 #    https://proton.me/support/install-bridge-linux-rpm-file
 #    https://proton.me/support/verifying-bridge-package
@@ -2375,8 +2869,12 @@ fi
 #  Find out what is slow or hanging:
 #    bash linux/security/proton_ag.sh --diagnose
 #    ps -ef --forest | grep -B2 -A6 proton_ag      # while it appears stuck
-#  Apply only the VPN settings (GUI must be closed):
+#  Apply only the configuration of installed tools (apps closed):
+#    bash linux/security/proton_ag.sh --configure
 #    bash linux/security/proton_ag.sh --vpn-config --nextdns-ips A.B.C.D,E.F.G.H --vpn-tray-servers CH#10,SE#25,NL#40
+#    bash linux/security/proton_ag.sh --configure --bridge --config bridge.disable-autoupdate=no
+#  What Bridge currently has:   protonmail-bridge --cli   then:  telemetry  /  updates
+#  Lumo Code:   lumo update --check      ls -ld ~/.lumo      cat ~/.lumo/config.json
 #    cat ~/.config/Proton/VPN/settings.json | jq '.custom_dns, .features, .telemetry'
 #  Disk use of kept downloads (never deleted by the script):
 #    du -sh <script data dir>/downloads/proton_ag/*
